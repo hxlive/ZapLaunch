@@ -17,7 +17,7 @@ type HWND = *mut c_void;
 
 pub mod tray;
 mod sound;
-pub use sound::{EventSound,play_event_sound,warm_event_sounds};
+pub use sound::{EventSound,play_event_sound,warm_event_sounds,set_event_sounds_active};
 
 /// 缓存调试追踪开关（避免在窗口过程和全局钩子中反复查询系统环境块）。
 pub fn trace_enabled() -> bool {
@@ -564,6 +564,7 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" {
     fn GetAsyncKeyState(vk: i32) -> i16;
+    fn GetKeyState(vk: i32) -> i16;
     fn MapVirtualKeyW(code: u32, map: u32) -> u32;
 }
 
@@ -807,7 +808,7 @@ static DROP_OLD_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomic
 static DROP_CALLBACK: std::sync::Mutex<Option<Box<dyn Fn(Vec<String>) + Send>>> =
     std::sync::Mutex::new(None);
 static DROP_ACTIVATED: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
-static PANEL_TAB_FALLBACK: std::sync::Mutex<Option<fn(bool)>> = std::sync::Mutex::new(None);
+static PANEL_TAB: std::sync::Mutex<Option<fn(isize, bool) -> bool>> = std::sync::Mutex::new(None);
 static PANEL_TAB_CONSUMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Slint 已消费本次 Tab 导航，后续翻译字符不能再进入原生默认处理。
@@ -829,6 +830,16 @@ const WM_NCACTIVATE: u32 = 0x0086;
 unsafe extern "system" fn drop_wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
     if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
         PANEL_TAB_CONSUMED.store(false,std::sync::atomic::Ordering::SeqCst);
+    }
+    // Tab may reach the panel without a translated character after input focus is restored.
+    if msg == WM_KEYDOWN && wparam == VK_TAB
+        && ![VK_CONTROL, VK_MENU, 0x5b, 0x5c].into_iter().any(|vk| GetKeyState(vk as i32) < 0)
+    {
+        let callback = PANEL_TAB.lock().ok().and_then(|slot| *slot);
+        if callback.is_some_and(|cb| cb(hwnd as isize, GetKeyState(VK_SHIFT as i32) < 0)) {
+            mark_panel_tab_consumed();
+            return 0;
+        }
     }
     // 系统 Tab 字符落到无菜单的主面板时，不交给默认窗口过程。
     let system_tab = msg == WM_SYSCHAR && (lparam >> 16) & 0xff == 0x0f;
@@ -868,17 +879,6 @@ unsafe extern "system" fn drop_wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lpa
         CallWindowProcW(previous, hwnd, msg, wparam, lparam)
     };
     // WM_SETFOCUS / WM_NCACTIVATE：先让 winit 处理，再通知宿主核对原生与界面焦点。
-    if msg == WM_CHAR && wparam == VK_TAB && (lparam >> 16) & 0xff == 0x0f
-        && !PANEL_TAB_CONSUMED.load(std::sync::atomic::Ordering::SeqCst)
-        && ![VK_CONTROL, VK_MENU, 0x5b, 0x5c].into_iter().any(is_key_pressed)
-    {
-        let callback = PANEL_TAB_FALLBACK.lock().ok().and_then(|slot| *slot);
-        if let Some(callback) = callback {
-            mark_panel_tab_consumed();
-            callback(is_key_pressed(VK_SHIFT));
-            return 0;
-        }
-    }
     if msg == WM_SETFOCUS || (msg == WM_NCACTIVATE && wparam != 0) {
         let callback = DROP_ACTIVATED.lock().ok().and_then(|slot| *slot);
         if let Some(callback) = callback { callback(); }
@@ -938,6 +938,21 @@ fn consumed_tab_characters_never_reach_default_processing_but_key_dispatch_and_i
         assert_eq!(unsafe { drop_wnd_proc(std::ptr::null_mut(),WM_SYSCHAR,9,0x200f0001) },0);
         assert_eq!(CALLS.load(Ordering::SeqCst),before);
     }
+    static TABS: AtomicUsize = AtomicUsize::new(0);
+    fn tab(_: isize, _: bool) -> bool {
+        TABS.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+    let callback = PANEL_TAB.lock().unwrap().replace(tab);
+    let before = CALLS.load(Ordering::SeqCst);
+    let hwnd = std::ptr::null_mut();
+    let tab_scan = 0x000f0001;
+    assert_eq!(unsafe { drop_wnd_proc(hwnd, WM_KEYDOWN, VK_TAB, tab_scan) }, 0);
+    assert_eq!(TABS.load(Ordering::SeqCst), 1, "Tab works without WM_CHAR");
+    assert_eq!(unsafe { drop_wnd_proc(hwnd, WM_CHAR, VK_TAB, tab_scan) }, 0);
+    assert_eq!(TABS.load(Ordering::SeqCst), 1, "translated Tab cannot navigate again");
+    assert_eq!(CALLS.load(Ordering::SeqCst), before);
+    *PANEL_TAB.lock().unwrap() = callback;
     DROP_OLD_PROC.store(old,Ordering::SeqCst); PANEL_TAB_CONSUMED.store(consumed,Ordering::SeqCst);
 }
 
@@ -949,7 +964,7 @@ fn consumed_tab_characters_never_reach_default_processing_but_key_dispatch_and_i
 /// 且 Slint 并未向外转发 winit 的 `DroppedFile` 事件。
 /// 因此这里必须先调用 `RevokeDragDrop` 撤销 winit 的 OLE 拖放目标，让系统回退到经典的
 /// `WM_DROPFILES` 路径，再配合 `ChangeWindowMessageFilterEx` 放行跨权限拖放消息。
-pub fn install_file_drop(hwnd: isize, callback: impl Fn(Vec<String>) + Send + 'static, activated: fn(), tab_fallback: fn(bool)) -> bool {
+pub fn install_file_drop(hwnd: isize, callback: impl Fn(Vec<String>) + Send + 'static, activated: fn(), tab: fn(isize, bool) -> bool) -> bool {
     if hwnd == 0 {
         return false;
     }
@@ -959,7 +974,7 @@ pub fn install_file_drop(hwnd: isize, callback: impl Fn(Vec<String>) + Send + 's
         return false;
     }
     if let Ok(mut slot) = DROP_ACTIVATED.lock() { *slot = Some(activated); } else { return false; }
-    if let Ok(mut slot) = PANEL_TAB_FALLBACK.lock() { *slot = Some(tab_fallback); } else { return false; }
+    if let Ok(mut slot) = PANEL_TAB.lock() { *slot = Some(tab); } else { return false; }
     unsafe {
         let h = hwnd as HWND;
         let _ = RevokeDragDrop(h);
@@ -981,6 +996,43 @@ pub fn install_file_drop(hwnd: isize, callback: impl Fn(Vec<String>) + Send + 's
     }
 }
 
+#[link(name = "comctl32")]
+extern "system" {
+    fn SetWindowSubclass(hwnd: HWND, callback: unsafe extern "system" fn(HWND,u32,usize,isize,usize,usize)->isize, id: usize, data: usize) -> i32;
+    fn DefSubclassProc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize;
+}
+
+/// A separate subclass keeps property-window drops independent of the main panel.
+pub fn install_props_drop(hwnd: isize, callback: fn(Vec<String>)) -> bool {
+    unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize, _: usize, data: usize) -> isize {
+        if msg == WM_DROPFILES {
+            let drop = w as HDROP;
+            let count = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
+            let mut paths = Vec::new();
+            for index in 0..count {
+                let len = DragQueryFileW(drop, index, std::ptr::null_mut(), 0);
+                let mut text = vec![0u16; len as usize + 1];
+                let copied = DragQueryFileW(drop, index, text.as_mut_ptr(), text.len() as u32);
+                if copied > 0 { paths.push(String::from_utf16_lossy(&text[..copied as usize])); }
+            }
+            DragFinish(drop);
+            let callback: fn(Vec<String>) = std::mem::transmute(data);
+            callback(paths);
+            return 0;
+        }
+        DefSubclassProc(hwnd, msg, w, l)
+    }
+    if hwnd == 0 { return false; }
+    unsafe {
+        if SetWindowSubclass(hwnd as HWND, procedure, 1, callback as usize) == 0 { return false; }
+        RevokeDragDrop(hwnd as HWND);
+        DragAcceptFiles(hwnd as HWND, 1);
+        ChangeWindowMessageFilterEx(hwnd as HWND, WM_DROPFILES, MSGFLT_ALLOW, std::ptr::null_mut());
+        ChangeWindowMessageFilterEx(hwnd as HWND, WM_COPYGLOBALDATA, MSGFLT_ALLOW, std::ptr::null_mut());
+    }
+    true
+}
+
 // ---------------------------------------------------------------------------
 // 原生文件 / 快捷方式 (.lnk) / EXE / 文件夹高清 RGBA 图标提取
 // ---------------------------------------------------------------------------
@@ -988,6 +1040,7 @@ pub fn install_file_drop(hwnd: isize, callback: impl Fn(Vec<String>) + Send + 's
 const SHGFI_ICON: u32 = 0x0000_0100;
 const SHGFI_LARGEICON: u32 = 0x0000_0000;
 const SHGFI_SYSICONINDEX: u32 = 0x0000_4000;
+const SHGFI_PIDL: u32 = 0x0000_0008;
 const SHIL_EXTRALARGE: i32 = 2; // 48x48 系统高清图标列表
 const ILD_TRANSPARENT: u32 = 0x0000_0001;
 const COINIT_APARTMENTTHREADED: u32 = 0x2;
@@ -1063,6 +1116,7 @@ struct BITMAPINFO {
 extern "system" {
     fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: u32) -> i32;
     fn CoUninitialize();
+    fn CoTaskMemFree(pv: *mut c_void);
     fn CoCreateInstance(
         rclsid: *const GUID,
         pUnkOuter: *mut c_void,
@@ -1092,6 +1146,13 @@ impl Drop for ComApartment {
 
 #[link(name = "shell32")]
 extern "system" {
+    fn SHParseDisplayName(
+        name: *const u16,
+        bind: *mut c_void,
+        item: *mut *mut c_void,
+        attributes_in: u32,
+        attributes_out: *mut u32,
+    ) -> i32;
     fn SHGetFileInfoW(
         pszPath: *const u16,
         dwFileAttributes: u32,
@@ -1125,7 +1186,23 @@ extern "system" {
     ) -> i32;
 }
 
-/// 提取任意文件、文件夹、快捷方式 (`.lnk`) 或可执行程序 (`.exe`) 的系统原生标准图标，
+pub const APPS_FOLDER_PREFIX: &str = "shell:AppsFolder\\";
+
+pub fn apps_folder_id(target: &str) -> Option<&str> {
+    let (prefix, id) = target.split_at_checked(APPS_FOLDER_PREFIX.len())?;
+    (prefix.eq_ignore_ascii_case(APPS_FOLDER_PREFIX)
+        && !id.is_empty() && !id.contains(['\\', '/', '\0'])).then_some(id)
+}
+
+struct ShellItemId(*mut c_void);
+
+impl Drop for ShellItemId {
+    fn drop(&mut self) {
+        if !self.0.is_null() { unsafe { CoTaskMemFree(self.0) }; }
+    }
+}
+
+/// 提取文件、文件夹、快捷方式或 AppsFolder 应用的系统原生图标，
 /// 返回 Shell 实际提供的分辨率；显示层另按窗口 DPI 平滑缩放，不能假定源图始终与目标尺寸一致。
 /// 保持原始构图比例，仅对满幅直角边缘做柔和圆角抗锯齿过渡。
 pub fn extract_file_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
@@ -1138,16 +1215,26 @@ pub fn extract_file_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
 
     unsafe {
         let _com = ComApartment::initialize();
+        let mut item = ShellItemId(std::ptr::null_mut());
+        let (source, flags) = if apps_folder_id(&normalized).is_some() {
+            let result = SHParseDisplayName(
+                wide_path.as_ptr(), std::ptr::null_mut(), &mut item.0, 0, std::ptr::null_mut(),
+            );
+            if result < 0 || item.0.is_null() { return None; }
+            (item.0.cast::<u16>() as *const u16, SHGFI_PIDL)
+        } else {
+            (wide_path.as_ptr(), 0)
+        };
 
         // ① 优先从 SHIL_EXTRALARGE (标准 48×48 逻辑像素，系统自动按 DPI 放大) 获取无快捷方式角标的原生图标
         let mut hicon: *mut c_void = std::ptr::null_mut();
         let mut shfi_idx: SHFILEINFOW = std::mem::zeroed();
         let idx_res = SHGetFileInfoW(
-            wide_path.as_ptr(),
+            source,
             0,
             &mut shfi_idx,
             std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_SYSICONINDEX,
+            SHGFI_SYSICONINDEX | flags,
         );
         if idx_res != 0 {
             let mut img_list: *mut c_void = std::ptr::null_mut();
@@ -1173,11 +1260,11 @@ pub fn extract_file_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
         if hicon.is_null() {
             let mut shfi: SHFILEINFOW = std::mem::zeroed();
             let res = SHGetFileInfoW(
-                wide_path.as_ptr(),
+                source,
                 0,
                 &mut shfi,
                 std::mem::size_of::<SHFILEINFOW>() as u32,
-                SHGFI_ICON | SHGFI_LARGEICON,
+                SHGFI_ICON | SHGFI_LARGEICON | flags,
             );
             if res == 0 || shfi.hIcon.is_null() {
                 return None;
@@ -1354,6 +1441,71 @@ const IID_IPERSIST_FILE: GUID = GUID {
 /// 供智能搜索使用：当用户拖入 `微信.lnk` 后，即使快捷方式文件名是中文，输入 `wechat` 或 `weixin`
 /// 也能匹配到 `.lnk` 背后真实的 `.exe` 路径与程序名。
 pub fn resolve_shortcut_target(path: &str) -> Option<String> {
+    with_shortcut(path, |_, _, target| Some(target))
+}
+
+pub struct Shortcut {
+    pub target: String,
+    pub arguments: String,
+    pub working_directory: String,
+    pub show: i32,
+    pub icon: String,
+}
+
+pub fn read_shortcut(path: &str) -> Option<Shortcut> {
+    const IID_DATA_LIST: GUID = GUID {
+        data1: 0x45e2_b4ae,
+        data2: 0xb1c3,
+        data3: 0x11d0,
+        data4: [0xb9, 0x2f, 0, 0xa0, 0xc9, 3, 0x12, 0xe1],
+    };
+    const SPECIAL_LAUNCH_FLAGS: u32 = 0x400 | 0x1000 | 0x2000 | 0x20000;
+    with_shortcut(path, |link, vtable, target| unsafe {
+        let query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*vtable);
+        let mut data = std::ptr::null_mut();
+        if query(link, &IID_DATA_LIST, &mut data) != 0 || data.is_null() { return None; }
+        let data_vtable = *(data as *const *const usize);
+        let get_flags: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
+            std::mem::transmute(*data_vtable.add(6));
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*data_vtable.add(2));
+        let mut flags = 0;
+        let status = get_flags(data, &mut flags);
+        release(data);
+        // Separate VDM, advertised MSI, Run as administrator and compatibility shims need Shell link launch.
+        if status != 0 || flags & SPECIAL_LAUNCH_FLAGS != 0 { return None; }
+
+        let mut buffer = vec![0u16; 32_768];
+        let mut get_text = |slot| {
+            buffer.fill(0);
+            let get: unsafe extern "system" fn(*mut c_void, *mut u16, i32) -> i32 =
+                std::mem::transmute(*vtable.add(slot));
+            if get(link, buffer.as_mut_ptr(), buffer.len() as i32) != 0 { return None; }
+            let len = buffer.iter().position(|&c| c == 0)?;
+            (len < buffer.len() - 1).then(|| String::from_utf16_lossy(&buffer[..len]))
+        };
+        let working_directory = get_text(8)?;
+        let arguments = get_text(10)?;
+        let get_show: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+            std::mem::transmute(*vtable.add(14));
+        let mut show = 0;
+        if get_show(link, &mut show) != 0 { return None; }
+
+        let get_icon: unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut i32) -> i32 =
+            std::mem::transmute(*vtable.add(16));
+        let mut icon_path = [0u16; 1024];
+        let mut icon_index = 0;
+        // shortcut: indexed icons use the target's default icon until the icon model supports resource indices.
+        let icon = if get_icon(link, icon_path.as_mut_ptr(), icon_path.len() as i32, &mut icon_index) == 0 && icon_index == 0 {
+            let len = icon_path.iter().position(|&c| c == 0).unwrap_or(0);
+            String::from_utf16_lossy(&icon_path[..len])
+        } else { String::new() };
+        Some(Shortcut { target, arguments, working_directory, show, icon })
+    })
+}
+
+fn with_shortcut<T>(path: &str, read: impl FnOnce(*mut c_void, *const usize, String) -> Option<T>) -> Option<T> {
     let trimmed = path.trim().trim_matches('"').trim();
     if !trimmed.to_ascii_lowercase().ends_with(".lnk") {
         return None;
@@ -1408,7 +1560,7 @@ pub fn resolve_shortcut_target(path: &str) -> Option<String> {
                 if get_path(psl, buf.as_mut_ptr(), buf.len() as i32, std::ptr::null_mut(), 0) == 0 {
                     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
                     if len > 0 {
-                        target_out = Some(String::from_utf16_lossy(&buf[..len]));
+                        target_out = read(psl, psl_vtbl, String::from_utf16_lossy(&buf[..len]));
                     }
                 }
             }

@@ -26,6 +26,7 @@ pub const CONFIG_DIR_ENV: &str = "ZAPLAUNCH_CONFIG_DIR";
 /// 配置加载结果。`read_only=true` 时禁止任何自动重建或设置写回，保护原始现场。
 #[derive(Debug)]
 pub struct LoadOutcome {
+    pub first_run: bool,
     pub config: AppConfig,
     pub read_only: bool,
     pub warning: Option<String>,
@@ -33,11 +34,11 @@ pub struct LoadOutcome {
 
 impl LoadOutcome {
     fn ready(config: AppConfig) -> Self {
-        Self { config, read_only: false, warning: None }
+        Self { first_run: false, config, read_only: false, warning: None }
     }
 
     fn read_only(config: AppConfig, warning: String) -> Self {
-        Self { config, read_only: true, warning: Some(warning) }
+        Self { first_run: false, config, read_only: true, warning: Some(warning) }
     }
 }
 
@@ -737,6 +738,7 @@ fn recover_missing_from_backups(dir: &Path) -> Option<LoadOutcome> {
                 normalize_config(&mut c);
                 return Some(match save_to(&c, dir) {
                     Ok(()) => LoadOutcome {
+                        first_run: false,
                         config: c,
                         read_only: false,
                         warning: Some(format!("主配置缺失，已从 config.bak.{i} 自动恢复")),
@@ -820,6 +822,7 @@ pub fn load_or_init_from(dir: &Path) -> LoadOutcome {
                 let c = AppConfig::default();
                 return match save_to(&c, dir) {
                     Ok(()) => LoadOutcome {
+                        first_run: false,
                         config: c,
                         read_only: false,
                         warning: Some(format!("损坏配置已备份到 {bak:?}，并重建默认配置")),
@@ -837,7 +840,7 @@ pub fn load_or_init_from(dir: &Path) -> LoadOutcome {
     }
     let c = AppConfig::default();
     match save_to(&c, dir) {
-        Ok(()) => LoadOutcome::ready(c),
+        Ok(()) => LoadOutcome { first_run: true, ..LoadOutcome::ready(c) },
         Err(e) => LoadOutcome::read_only(c, format!("默认配置写入失败，已按只读模式运行：{e}")),
     }
 }

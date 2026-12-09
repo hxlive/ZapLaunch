@@ -17,7 +17,7 @@ fn main() {
         String::from_utf8(output.stdout).expect("构建日期编码错误").trim().to_owned()
     });
     assert!(build_date.len() == 6 && build_date.bytes().all(|b| b.is_ascii_digit()), "构建日期须为六位 yyMMdd");
-    let display_version = format!("{} Beta · Build {build_date}", env!("CARGO_PKG_VERSION"));
+    let display_version = format!("{} · Build {build_date}", env!("CARGO_PKG_VERSION"));
     println!("cargo:rustc-env=ZAPLAUNCH_DISPLAY_VERSION={display_version}");
 
 
@@ -32,7 +32,7 @@ fn main() {
     let version = &display_version;
     let author = rc_string(env!("CARGO_PKG_AUTHORS"));
     let description = rc_string(env!("CARGO_PKG_DESCRIPTION"));
-    let flags = if env::var("PROFILE").as_deref() == Ok("release") { 2 } else { 3 };
+    let flags = if env::var("PROFILE").as_deref() == Ok("release") { 0 } else { 1 };
     fs::write(&rc, format!(r#"#pragma code_page(65001)
 1 ICON "{icon_path}"
 LANGUAGE 0x04, 0x02

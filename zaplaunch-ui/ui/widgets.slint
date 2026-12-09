@@ -574,17 +574,31 @@ export component FormField inherits Rectangle {
             visible: root.text == "" && !input.has-focus;
         }
 
-        input := TextInput {
+        Rectangle {
             x: 10px;
             y: 0;
             width: parent.width - 20px;
             height: parent.height;
-            text <=> root.text;
-            font-size: 13px;
-            color: Palette.ink;
-            vertical-alignment: center;
-            enabled: root.editable;
-            single-line: true;
+            clip: true;
+            input := TextInput {
+                property <length> scroll-x;
+                x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.scroll-x));
+                width: max(parent.width - self.text-cursor-width, self.preferred-width);
+                height: parent.height;
+                text <=> root.text;
+                font-size: 13px;
+                color: Palette.ink;
+                vertical-alignment: center;
+                enabled: root.editable;
+                single-line: true;
+                cursor-position-changed(position) => {
+                    if position.x + self.scroll-x < 10px {
+                        self.scroll-x = 10px - position.x;
+                    } else if position.x + self.scroll-x > parent.width - 10px - self.text-cursor-width {
+                        self.scroll-x = parent.width - 10px - position.x - self.text-cursor-width;
+                    }
+                }
+            }
         }
     }
 }

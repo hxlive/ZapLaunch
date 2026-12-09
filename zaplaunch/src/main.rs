@@ -25,6 +25,7 @@ mod icon_scaling;
 mod icon_disk_cache;
 mod web_icons;
 mod config_writer;
+mod app_import;
 
 /// 网格列数默认值（配置 grid_columns 缺省 / 越界时用；合法范围 6~8）。
 /// 7 是能放下最长按钮名的最大列数，见 zaplaunch_core::clamp_grid_columns 注释。
@@ -62,6 +63,7 @@ const PATH_CACHE_LIMIT: usize = 512;
 // `Timer` 及各类 UI 组件句柄含 `PhantomData<*mut ()>`，既非 Send 也非 Sync，
 // 统一挂在 thread_local 中，仅在 UI 线程访问，无需 `unsafe impl Send` 包装。
 thread_local! {
+    static GROUP_LAUNCHES: RefCell<std::collections::VecDeque<PendingLaunch>> = const { RefCell::new(std::collections::VecDeque::new()) };
     static DEFERRED: RefCell<Vec<Timer>> = const { RefCell::new(Vec::new()) };
     static ESC_TIMER: RefCell<Option<Rc<Timer>>> = const { RefCell::new(None) };
     static BLUR_TIMER: RefCell<Option<Rc<Timer>>> = const { RefCell::new(None) };
@@ -69,6 +71,7 @@ thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
     /// ③ 搜索词。UI 与 Rust 的唯一事实来源：输入框改词 → 写这里 → 重算网格；Rust 清词 → set_query("")。
     static SEARCH: RefCell<String> = const { RefCell::new(String::new()) };
+    static SEARCH_REVISION: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// 网格第 n 格 → 真实按钮坐标 `(群组下标, 群内下标)`。
     static HIT_MAP: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
     /// 文件图标与失败结果共用有界缓存；命中只更新使用次序，不重复提取。
@@ -123,7 +126,14 @@ fn notify_asset_ready() {
     if !ASSET_NOTIFY_PENDING.swap(true, Ordering::SeqCst) { push_tray_event(TrayEvent::AssetReady); }
 }
 static NEXT_ICON_REQUEST: AtomicUsize = AtomicUsize::new(1);
-enum AssetRequest { Icon(String, usize, bool), Clean(std::path::PathBuf, Vec<String>), Drop(Vec<String>, Vec<String>, usize, usize), Import(String), Export(AppConfig, String) }
+enum AssetRequest { Icon(String, usize, bool), Clean(std::path::PathBuf, Vec<String>), Drop(Vec<String>, DropContext), Import(String), Export(AppConfig, String) }
+
+struct DropContext {
+    groups: Vec<String>,
+    group: usize,
+    generation: usize,
+    search_revision: usize,
+}
 enum WebsiteRequest { Icon(String, usize, bool), Keep(std::collections::HashSet<String>) }
 
 #[derive(Default)]
@@ -178,7 +188,7 @@ fn enqueue_website(queue: &mut std::collections::VecDeque<WebsiteRequest>, reque
     else { queue.push_back(request); }
 }
 
-enum AssetResult { Icon(String, usize, IconPixels, bool), Shortcut(String, Option<String>), CacheCleaned(usize), Drop(Vec<ButtonConfig>, usize, Vec<String>, usize, usize), Import(Result<AppConfig, String>), Export(Result<(), String>) }
+enum AssetResult { Icon(String, usize, IconPixels, bool), Shortcut(String, Option<String>), CacheCleaned(usize), Drop(Vec<ButtonConfig>, usize, DropContext), Import(Result<AppConfig, String>), Export(Result<(), String>) }
 static DROP_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 struct AssetWorker {
     requests: std::sync::mpsc::Sender<AssetRequest>,
@@ -240,18 +250,18 @@ fn asset_worker() -> Option<&'static AssetWorker> {
                 let result = match request {
                     AssetRequest::Icon(path,id,force) => {
                         let pixels = if let Some(file) = path.strip_prefix("image:") {
-                            web_icons::load_file(std::path::Path::new(file))
+                            icon_disk_cache::load(&path,&icon_cache,force,|| web_icons::load_file(std::path::Path::new(file)))
                         } else { icon_disk_cache::load(&path,&icon_cache,force,|| zaplaunch_sys::extract_file_icon_rgba(&path)) };
-                        let cache_ok = !force || path.starts_with("image:") || pixels.as_ref().map(|pixels| icon_disk_cache::matches_pixels(&path,&icon_cache,pixels)).unwrap_or(false);
+                        let cache_ok = !force || pixels.as_ref().map(|pixels| icon_disk_cache::matches_pixels(&path,&icon_cache,pixels)).unwrap_or(false);
                         AssetResult::Icon(path,id,pixels,cache_ok)
                     }
                     AssetRequest::Import(path) => AssetResult::Import(zaplaunch_core::import_from(std::path::Path::new(&path)).map_err(|e| e.to_string())),
                     AssetRequest::Export(config, path) => AssetResult::Export(zaplaunch_core::export_to(&config, std::path::Path::new(&path)).map_err(|e| e.to_string())),
                     AssetRequest::Clean(root,keys) => AssetResult::CacheCleaned(clean_icon_cache(&root,&keys)),
-                    AssetRequest::Drop(paths, groups, gi, generation) => {
+                    AssetRequest::Drop(paths, context) => {
                         let buttons: Vec<_> = paths.iter().filter_map(|p| button_from_path(p)).collect();
                         let rejected = paths.len() - buttons.len();
-                        AssetResult::Drop(buttons, rejected, groups, gi, generation)
+                        AssetResult::Drop(buttons, rejected, context)
                     }
                 };
                 if result_tx.send(result).is_err() { break; }
@@ -313,8 +323,10 @@ fn current_search_trimmed() -> String {
 fn set_search_query(val: &str) {
     SEARCH.with(|s| {
         let mut b = s.borrow_mut();
+        if b.as_str() == val { return; }
         b.clear();
         b.push_str(val);
+        SEARCH_REVISION.set(SEARCH_REVISION.get().wrapping_add(1));
     });
 }
 
@@ -459,8 +471,8 @@ fn show_panel(p: &MainPanel, app: &AppConfig) {
         zaplaunch_sys::tray::resize_and_clamp_window(hwnd, phys_w, phys_h, phys_margin);
     }
     let _ = p.show();
-    if app.sound_enabled { zaplaunch_sys::warm_event_sounds(); }
-    if !p.get_group_modal_open() { p.invoke_focus_search(); }
+    zaplaunch_sys::set_event_sounds_active(app.sound_enabled);
+    if !p.get_group_modal_open() { p.invoke_focus_search_on_show(); }
     if let Some(hwnd) = hwnd_of(p) {
         zaplaunch_sys::restore_window(hwnd);
     }
@@ -500,7 +512,7 @@ fn show_panel(p: &MainPanel, app: &AppConfig) {
                 // 被系统丢弃的像素仍被 softbuffer 当作有效局部帧复用。
                 request_full_redraw(q.window());
                 // 输入法由 Slint TextInput 焦点统一管理，不能绕过 winit 单独恢复原生上下文。
-                if !zaplaunch_sys::install_file_drop(hwnd, push_dropped_files, notify_panel_activated, notify_panel_tab_fallback) {
+                if !zaplaunch_sys::install_file_drop(hwnd, push_dropped_files, notify_panel_activated, notify_panel_tab) {
                     eprintln!("[zaplaunch] 主面板文件拖放入口安装失败");
                 }
             }
@@ -509,6 +521,9 @@ fn show_panel(p: &MainPanel, app: &AppConfig) {
 }
 
 fn mark_panel_hidden(p: &MainPanel) {
+    zaplaunch_sys::set_event_sounds_active(false);
+    p.set_pinned(false);
+    p.set_hover_text("".into());
     PANEL_VISIBLE.store(false, Ordering::SeqCst);
     VISIBILITY_GENERATION.fetch_add(1, Ordering::SeqCst);
     ESC_TIMER.with(|slot| {
@@ -543,7 +558,11 @@ fn icon_def(name: &str) -> &'static icons::IconDef {
 }
 
 fn file_icon_key(path: &str, custom: bool) -> Option<String> {
-    let key = path.trim().trim_matches('"').trim().replace('/', "\\").to_lowercase();
+    let path = path.trim().trim_matches('"').trim().replace('/', "\\");
+    if let Some(id) = zaplaunch_sys::apps_folder_id(&path) {
+        return Some(format!("{}{id}", zaplaunch_sys::APPS_FOLDER_PREFIX));
+    }
+    let key = path.to_lowercase();
     if key.is_empty() || key.starts_with("http:") || key.starts_with("https:")
         || key.starts_with("ms-") || key.starts_with("shell:") { return None; }
     Some(if custom && (key.ends_with(".png") || key.ends_with(".ico")) { format!("image:{key}") } else { key })
@@ -688,7 +707,7 @@ fn begin_cache_rebuild(c: &AppConfig, root: std::path::PathBuf, w: Option<&Setti
 }
 
 fn clean_icon_cache(root: &std::path::Path, keys: &[String]) -> usize {
-    let local: std::collections::HashSet<_> = keys.iter().filter(|key| !key.starts_with("http:") && !key.starts_with("https:") && !key.starts_with("image:"))
+    let local: std::collections::HashSet<_> = keys.iter().filter(|key| !key.starts_with("http:") && !key.starts_with("https:"))
         .map(|key| icon_disk_cache::cache_file_name(key)).collect();
     let web: std::collections::HashSet<_> = keys.iter().filter(|key| key.starts_with("http:") || key.starts_with("https:"))
         .map(|key| web_icons::cache_file_name(key)).collect();
@@ -1014,6 +1033,7 @@ fn refresh_search(p: &MainPanel, c: &AppConfig, gi: usize, query: &str) {
 /// 所有会改变「网格里显示什么」的入口（切群组 / 增删改按钮 / 搜索 / 清词 / 恢复默认）
 /// 一律收敛到这里 —— 避免同一个网格两套刷新逻辑各写一份、状态打架。
 fn refresh_view(p: &MainPanel, c: &AppConfig) {
+    p.set_hover_text("".into());
     let gi = (p.get_current_group() as usize).min(c.groups.len().saturating_sub(1));
     let q = current_search_trimmed();
     if q.is_empty() {
@@ -1046,8 +1066,7 @@ fn empty_button() -> ButtonConfig {
     }
 }
 
-/// 拖入的文件/快捷方式 → 新按钮。快捷方式保持 .lnk 目标，由 ShellExecute
-/// 按快捷方式自身参数启动；不擅自解析并丢掉它原有的参数、图标和工作目录。
+/// 拖入普通快捷方式时保存真实目标和启动参数。
 fn button_from_path(path: &str) -> Option<ButtonConfig> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -1058,8 +1077,8 @@ fn button_from_path(path: &str) -> Option<ButtonConfig> {
     if !p.exists() && p.symlink_metadata().is_err() {
         return None;
     }
-    let label = p
-        .file_stem()
+    let directory = p.is_dir();
+    let label = (if directory { p.file_name() } else { p.file_stem() })
         .or_else(|| p.file_name())
         .map(|s| s.to_string_lossy().trim().to_string())
         .filter(|s| !s.is_empty())
@@ -1067,8 +1086,9 @@ fn button_from_path(path: &str) -> Option<ButtonConfig> {
     if label.is_empty() {
         return None;
     }
-    let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-    Some(ButtonConfig {
+    let ext = if directory { String::new() }
+        else { p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase() };
+    let mut button = ButtonConfig {
         label,
         target: trimmed.to_string(),
         params: String::new(),
@@ -1077,13 +1097,40 @@ fn button_from_path(path: &str) -> Option<ButtonConfig> {
         } else {
             p.parent().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default()
         },
-        // 留空表示直接使用该快捷方式/文件/EXE/文件夹原本的系统图标
+        // 留空表示使用目标的系统图标。
         icon: String::new(),
         hotkey: String::new(),
         window_state: "normal".into(),
         launch_on_startup: false,
         run_count: 0,
-    })
+    };
+    if ext == "lnk" {
+        if let Some(link) = zaplaunch_sys::read_shortcut(trimmed) {
+            let target = std::path::Path::new(&link.target);
+            let nested = target.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
+            let state = match link.show {
+                0 => Some("hidden"),
+                1 => Some("normal"),
+                2 | 6 | 7 => Some("minimized"),
+                3 => Some("maximized"),
+                _ => None,
+            };
+            if let Some(state) = state.filter(|_| target.is_absolute() && !nested) {
+                let icon = std::path::Path::new(&link.icon);
+                if icon.is_absolute() && icon.extension().and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ico") || ext.eq_ignore_ascii_case("png"))
+                    && icon.is_file()
+                {
+                    button.icon = link.icon;
+                }
+                button.target = link.target;
+                button.params = link.arguments;
+                button.work_dir = link.working_directory;
+                button.window_state = state.into();
+            }
+        }
+    }
+    Some(button)
 }
 
 #[derive(Clone, Copy)]
@@ -1112,7 +1159,8 @@ fn panel_hide_generation(hide_after: bool) -> Option<usize> {
 
 fn remap_pending_buttons(map: impl Fn(usize, usize) -> Option<(usize, usize)>) {
     PENDING_LAUNCHES.with(|pending| {
-        for request in pending.borrow_mut().values_mut() {
+        GROUP_LAUNCHES.with(|queue| {
+        for request in pending.borrow_mut().values_mut().chain(queue.borrow_mut().iter_mut()) {
             if let LaunchSource::Button(group, button) = request.source {
                 request.source = match map(group, button) {
                     Some((group, button)) => LaunchSource::Button(group, button),
@@ -1120,6 +1168,7 @@ fn remap_pending_buttons(map: impl Fn(usize, usize) -> Option<(usize, usize)>) {
                 };
             }
         }
+        });
     });
 }
 
@@ -1204,6 +1253,22 @@ fn queue_launch(p: &MainPanel, mut request: PendingLaunch) {
         zaplaunch_sys::show_error(&format!("无法创建启动线程：{e}"));
     } else if sound_on {
         zaplaunch_sys::play_event_sound(zaplaunch_sys::EventSound::Click);
+    }
+}
+
+fn pump_group_launches(p: &MainPanel) {
+    loop {
+        let available = GROUP_LAUNCHES.with(|queue| {
+            let queue = queue.borrow();
+            let Some(request) = queue.front() else { return false; };
+            PENDING_LAUNCHES.with(|pending| {
+                let pending = pending.borrow();
+                launch_slots_available(pending.len(), pending.values().filter(|r| r.network).count(), request.network)
+            })
+        });
+        if !available { break; }
+        let request = GROUP_LAUNCHES.with(|queue| queue.borrow_mut().pop_front()).unwrap();
+        queue_launch(p, request);
     }
 }
 
@@ -1469,6 +1534,10 @@ fn request_hotkey(text: &str, fallback: Option<zaplaunch_sys::tray::Hotkey>) -> 
 fn refresh_current(panel: &Weak<MainPanel>, app: &Rc<RefCell<AppConfig>>) {
     if let Some(p) = panel.upgrade() {
         let c = app.borrow();
+        if p.get_history_open() {
+            p.set_history(ModelRc::new(VecModel::from(history_rows(&c))));
+            if c.history.is_empty() { p.set_history_open(false); }
+        }
         refresh_view(&p, &c);
     }
 }
@@ -1542,6 +1611,12 @@ fn build_settings(
     slot: Rc<RefCell<Option<SettingsWindow>>>,
 ) -> SettingsWindow {
     let w = SettingsWindow::new().expect("settings window");
+    let import_panel = panel.clone();
+    w.on_add_installed_apps(move || {
+        if let Some(panel) = import_panel.upgrade() {
+            panel.invoke_import_apps(panel.get_current_group());
+        }
+    });
     w.window().on_close_requested({
         let weak = w.as_weak();
         move || {
@@ -1602,7 +1677,9 @@ fn build_settings(
                 let dark = resolve_dark(&app2.borrow());
                 if let Some(w) = ww.upgrade() { fill_settings(&w, &app2.borrow()); w.global::<Palette>().set_dark(dark); }
                 if let Some(p) = panel.upgrade() { p.global::<Palette>().set_dark(dark); }
-                if ok && app2.borrow().sound_enabled { zaplaunch_sys::warm_event_sounds(); }
+                if ok {
+                    zaplaunch_sys::set_event_sounds_active(app2.borrow().sound_enabled && PANEL_VISIBLE.load(Ordering::SeqCst));
+                }
                 refresh_current(&panel, &app2);
             });
         });
@@ -1659,10 +1736,15 @@ fn build_settings(
     {
         let app = app.clone();
         let ww = w.as_weak();
+        let panel = panel.clone();
         w.on_clear_history(move || {
             let ww = ww.clone();
+            let (panel, app2) = (panel.clone(), app.clone());
             commit_config(&app, |c| c.history.clear(), move |ok| {
-                if ok { if let Some(x) = ww.upgrade() { x.set_history_count(0); } }
+                if ok {
+                    if let Some(x) = ww.upgrade() { x.set_history_count(0); }
+                    refresh_current(&panel, &app2);
+                }
             });
         });
     }
@@ -1725,6 +1807,7 @@ fn build_settings(
                 request_hotkey("Ctrl+Alt+Space", fallback);
                 if let Some(w) = ww.upgrade() { fill_settings(&w, &app2.borrow()); w.global::<Palette>().set_dark(resolve_dark(&app2.borrow())); }
                 if let Some(p) = panel.upgrade() { p.global::<Palette>().set_dark(resolve_dark(&app2.borrow())); }
+                zaplaunch_sys::set_event_sounds_active(app2.borrow().sound_enabled && PANEL_VISIBLE.load(Ordering::SeqCst));
                 refresh_current(&panel, &app2);
             });
         });
@@ -1962,6 +2045,7 @@ fn fill_new_props(
     default_label: &str,
 ) -> bool {
     let Some(g) = c.groups.get(gi) else { return false; };
+    w.set_drop_revision(w.get_drop_revision().wrapping_add(1));
     w.set_editing(false);
     w.set_copying(false);
     fill_props_groups(w,c,gi);
@@ -1981,6 +2065,16 @@ fn build_props(
     slot: Rc<RefCell<Option<PropsWindow>>>,
 ) -> PropsWindow {
     let w = PropsWindow::new().expect("props window");
+    let drop_window = w.as_weak();
+    defer(50, move || {
+        if let Some(w) = drop_window.upgrade() {
+            if let Some(hwnd) = hwnd_of_window(w.window()) {
+                if !zaplaunch_sys::install_props_drop(hwnd, props_dropped_files) {
+                    zaplaunch_sys::show_error("拖入解析入口未能启用，请重新打开添加窗口。");
+                }
+            }
+        }
+    });
     w.window().on_close_requested({
         let weak = w.as_weak();
         move || {
@@ -2015,7 +2109,7 @@ fn build_props(
                 1 => {
                     if let Some(path) = zaplaunch_sys::open_icon_dialog(hwnd_of_window(w.window()).unwrap_or(0)) {
                         w.set_button_icon(path.into());
-                        w.set_icon_status("图标引用原文件，移动文件后需重新选择".into());
+                        w.set_icon_status("已选择图标，加载成功后会保留缓存".into());
                     }
                 }
                 2 => {
@@ -2343,6 +2437,30 @@ fn show_group_modal(p: &MainPanel) {
 }
 
 fn bind_group_actions(panel: &MainPanel, app: &Rc<RefCell<AppConfig>>) {
+    {
+        let weak = panel.as_weak();
+        let app = app.clone();
+        panel.on_open_group(move |index| {
+            let Some(p) = weak.upgrade() else { return; };
+            if GROUP_LAUNCHES.with(|queue| !queue.borrow().is_empty()) {
+                zaplaunch_sys::show_error("上一组仍在启动，请稍后重试。");
+                return;
+            }
+            let c = app.borrow();
+            let Some(group) = c.groups.get(index.max(0) as usize) else { return; };
+            let requests = group.buttons.iter().enumerate().map(|(bi, b)| PendingLaunch {
+                source: LaunchSource::Button(index.max(0) as usize, bi),
+                target: b.target.clone(), params: b.params.clone(), dir: b.work_dir.clone(),
+                label: b.label.clone(), window_state: b.window_state.clone(), sound_on: false,
+                hide_generation: None, hist_on: c.history_enabled, hist_max: c.history_limit,
+                network: zaplaunch_sys::is_network_path(&b.target) || zaplaunch_sys::is_network_path(&b.work_dir),
+                timed_out: false, timeout: Timer::default(),
+            }).collect();
+            GROUP_LAUNCHES.with(|queue| *queue.borrow_mut() = requests);
+            drop(c);
+            pump_group_launches(&p);
+        });
+    }
     // ---- ⑭ 分组管理：新建分组（「+ 分组」按钮）与编辑/重命名/删除分组（右键分组标签） ----
     let group_edit_ctx: Rc<RefCell<Option<(usize, Vec<String>)>>> = Rc::new(RefCell::new(None));
     {
@@ -2428,10 +2546,12 @@ fn bind_group_actions(panel: &MainPanel, app: &Rc<RefCell<AppConfig>>) {
             commit_config(&appc, |c| *c = next, move |ok| {
             if !ok { return; }
             let Some(p) = pp.upgrade() else { return; };
-            let selected = if let Some(from) = edit_idx.filter(|from| *from != target_group) {
-                // 启动结果仍在异步返回，同步旧坐标以免使用次数记到错误分组。
-                remap_pending_buttons(|group, button| Some((group_index_after_move(group, from, target_group), button)));
-                group_index_after_move(p.get_current_group().max(0) as usize,from,target_group)
+            let selected = if let Some(from) = edit_idx {
+                if from != target_group {
+                    // 启动结果仍在异步返回，同步旧坐标以免使用次数记到错误分组。
+                    remap_pending_buttons(|group, button| Some((group_index_after_move(group, from, target_group), button)));
+                }
+                group_index_after_move(p.get_current_group().max(0) as usize, from, target_group)
             } else { target_group };
             let same_editor = *ctx.borrow() == edit;
             let keep_draft = p.get_group_modal_open() && (!same_editor
@@ -2529,8 +2649,43 @@ fn push_tray_event(ev: TrayEvent) {
 
 fn notify_panel_activated() { push_tray_event(TrayEvent::PanelActivated); }
 
-fn notify_panel_tab_fallback(backwards: bool) {
-    push_tray_event(TrayEvent::PanelTabFallback(backwards, VISIBILITY_GENERATION.load(Ordering::SeqCst)));
+fn props_dropped_files(paths: Vec<String>) {
+    HOST.with(|host| {
+        let host = host.borrow();
+        let Some(host) = host.as_ref() else { return; };
+        let props = host.props.borrow();
+        let Some(w) = props.as_ref().filter(|w| !w.get_editing()) else { return; };
+        if paths.len() != 1 {
+            zaplaunch_sys::show_error("添加界面每次解析一个文件；批量添加请拖入主面板。");
+            return;
+        }
+        let original = (w.get_button_target(), w.get_button_label(), w.get_button_params(), w.get_button_work_dir(),
+            w.get_button_icon(), w.get_button_hotkey(), w.get_window_state(), w.get_launch_on_startup());
+        let revision = w.get_drop_revision().wrapping_add(1);
+        w.set_drop_revision(revision);
+        let weak = w.as_weak();
+        if let Err(error) = std::thread::Builder::new().name("zaplaunch-parse-drop".into()).spawn(move || {
+            let button = button_from_path(&paths[0]);
+            let _ = weak.upgrade_in_event_loop(move |w| {
+                if !w.window().is_visible() || w.get_editing() || w.get_drop_revision() != revision
+                    || w.get_recording()
+                    || original != (w.get_button_target(), w.get_button_label(), w.get_button_params(), w.get_button_work_dir(),
+                        w.get_button_icon(), w.get_button_hotkey(), w.get_window_state(), w.get_launch_on_startup()) { return; }
+                if let Some(button) = button { fill_props_fields(&w, &button); }
+                else { zaplaunch_sys::show_error("无法解析拖入的文件，请检查文件是否存在。"); }
+            });
+        }) {
+            zaplaunch_sys::show_error(&format!("无法开始解析：{error}"));
+        }
+    });
+}
+
+fn notify_panel_tab(hwnd: isize, backwards: bool) -> bool {
+    if !PANEL_VISIBLE.load(Ordering::SeqCst) || !zaplaunch_sys::tray::is_foreground_window(hwnd) {
+        return false;
+    }
+    push_tray_event(TrayEvent::PanelTab(backwards, VISIBILITY_GENERATION.load(Ordering::SeqCst)));
+    true
 }
 
 fn push_dropped_files(paths: Vec<String>) {
@@ -2593,13 +2748,14 @@ impl Host {
             return;
         }
         let Some(request) = PENDING_LAUNCHES.with(|q| q.borrow_mut().remove(&id)) else { return; };
+        pump_group_launches(p);
         if !ok {
             if !request.timed_out { zaplaunch_sys::show_error(&format!("无法启动「{}」。\n请检查目标、参数和工作目录。\n{}", request.label, request.target)); }
             refresh_current(&p.as_weak(), &self.app);
             return;
         }
         if !request.timed_out { p.set_history_open(false); }
-        if request.hide_generation.is_some()
+        if !p.get_pinned() && request.hide_generation.is_some()
             && request.hide_generation == panel_hide_generation(true) {
             hide_panel(p);
         }
@@ -2607,7 +2763,16 @@ impl Host {
         apply_launch_success(&mut next, &request);
         if !CONFIG_READ_ONLY.load(Ordering::SeqCst) {
             match config_writer::get().and_then(|w| w.save(&next, false)) {
-                Ok(()) => *self.app.borrow_mut() = next,
+                Ok(()) => {
+                    if next.tile_order == "usage" && !p.get_searching() {
+                        if let Some((gi, bi)) = hit_at(SEL_IDX.load(Ordering::SeqCst)) {
+                            if let Some(position) = display_order(&next, gi).iter().position(|&index| index == bi) {
+                                SEL_IDX.store(position, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    *self.app.borrow_mut() = next;
+                }
                 Err(e) => zaplaunch_sys::show_error(&format!("启动统计未保存：{e}")),
             }
         }
@@ -2651,18 +2816,22 @@ impl Host {
             zaplaunch_sys::show_error("上一批文件仍在检查，请稍后重试。");
             return;
         }
-        let groups = self.app.borrow().groups.iter().map(|g| g.name.clone()).collect();
-        let gi = p.get_current_group().max(0) as usize;
-        let generation = VISIBILITY_GENERATION.load(Ordering::SeqCst);
-        if asset_worker().map(|w| w.requests.send(AssetRequest::Drop(paths, groups, gi, generation)).is_ok()) != Some(true) {
+        let context = DropContext {
+            groups: self.app.borrow().groups.iter().map(|g| g.name.clone()).collect(),
+            group: p.get_current_group().max(0) as usize,
+            generation: VISIBILITY_GENERATION.load(Ordering::SeqCst),
+            search_revision: SEARCH_REVISION.get(),
+        };
+        if asset_worker().map(|w| w.requests.send(AssetRequest::Drop(paths, context)).is_ok()) != Some(true) {
             DROP_PENDING.store(false, Ordering::SeqCst);
             zaplaunch_sys::show_error("无法检查拖入的文件，请重试。");
         }
     }
 
-    fn finish_drop(&self, buttons: Vec<ButtonConfig>, rejected: usize, groups: Vec<String>, gi: usize, generation: usize) {
+    fn finish_drop(&self, buttons: Vec<ButtonConfig>, rejected: usize, context: DropContext) {
         DROP_PENDING.store(false, Ordering::SeqCst);
         let Some(p) = self.panel.upgrade() else { return; };
+        let DropContext { groups, group: gi, generation, search_revision } = context;
         if groups != self.app.borrow().groups.iter().map(|g| g.name.clone()).collect::<Vec<_>>() || gi >= groups.len() {
             zaplaunch_sys::show_error("检查文件期间群组已改变，请重新拖入。");
             return;
@@ -2686,7 +2855,7 @@ impl Host {
             zaplaunch_sys::play_event_sound(zaplaunch_sys::EventSound::Click);
         }
         if let Some(visible_generation) = panel_hide_generation(true) {
-            if visible_generation == generation {
+            if visible_generation == generation && SEARCH_REVISION.get() == search_revision {
                 set_search_query("");
                 p.set_query("".into());
             }
@@ -2706,7 +2875,7 @@ impl Host {
         match ev {
             TrayEvent::ConfigSaved(id, result) => finish_config(id, result),
             TrayEvent::PanelActivated => { recover_panel_input_method(&p); }
-            TrayEvent::PanelTabFallback(backwards, generation) => {
+            TrayEvent::PanelTab(backwards, generation) => {
                 if generation == VISIBILITY_GENERATION.load(Ordering::SeqCst)
                     && PANEL_VISIBLE.load(Ordering::SeqCst)
                     && hwnd_of(&p).is_some_and(zaplaunch_sys::tray::is_foreground_window)
@@ -2771,7 +2940,7 @@ impl Host {
                                 }
                             }
                         }
-                        AssetResult::Drop(buttons, rejected, groups, gi, generation) => self.finish_drop(buttons, rejected, groups, gi, generation),
+                        AssetResult::Drop(buttons, rejected, context) => self.finish_drop(buttons, rejected, context),
                         AssetResult::Icon(key, id, pixels, cache_ok) => {
                             if !complete_icon(&key, id) { continue; }
                             let ok = pixels.is_some();
@@ -3040,6 +3209,7 @@ fn main() {
     let app: Rc<RefCell<AppConfig>> = Rc::new(RefCell::new(loaded.config));
 
     let panel = MainPanel::new().expect("failed to create window");
+    app_import::bind(&panel, &app);
     panel.on_tab_consumed(zaplaunch_sys::mark_panel_tab_consumed);
     icon_scaling::bind(panel.global::<zaplaunch_ui::IconRenderer>());
 
@@ -3068,7 +3238,7 @@ fn main() {
             if let Some(p) = weak.upgrade() {
                 if let Some(hwnd) = hwnd_of(&p) {
                     zaplaunch_sys::round_window_corners(hwnd);
-                    zaplaunch_sys::install_file_drop(hwnd, push_dropped_files, notify_panel_activated, notify_panel_tab_fallback);
+                    zaplaunch_sys::install_file_drop(hwnd, push_dropped_files, notify_panel_activated, notify_panel_tab);
                 }
             }
         });
@@ -3396,6 +3566,20 @@ fn main() {
     }
     // 面板「＋」与托盘「新建按钮…」共用同一条新建链路，不再留空回调。
     panel.on_add_clicked(|| push_tray_event(TrayEvent::NewButton));
+    {
+        let weak = panel.as_weak();
+        let app = app.clone();
+        panel.on_tile_hovered(move |row, col, on| {
+            if !on { return; }
+            let Some(p) = weak.upgrade() else { return; };
+            let text =
+                hit_at(row.max(0) as usize * CUR_COLS.load(Ordering::SeqCst) + col.max(0) as usize)
+                    .and_then(|(gi, bi)| app.borrow().groups.get(gi).and_then(|g| g.buttons.get(bi))
+                        .map(|b| format!("{} · {}", b.label, b.target)))
+                    .unwrap_or_default();
+            p.set_hover_text(text.into());
+        });
+    }
 
     bind_group_actions(&panel,&app);
 
@@ -3625,7 +3809,7 @@ fn main() {
             if !PANEL_VISIBLE.load(Ordering::SeqCst) {
                 return;
             }
-            if !app.borrow().hide_on_blur {
+            if weak.upgrade().is_some_and(|p| p.get_pinned()) || !app.borrow().hide_on_blur {
                 return;
             }
             // 文件拖动期间焦点仍在资源管理器等来源窗口，不能因此把刚呼出的
@@ -3679,6 +3863,12 @@ fn main() {
     });
 
     // 事件循环启动前到达的托盘/拖放事件只入队，无法 invoke；首轮主动补取，避免滞留。
+    if loaded.first_run && !tray_only && !stress && secs == 0 {
+        let weak = panel.as_weak();
+        defer(150, move || {
+            if let Some(panel) = weak.upgrade() { panel.invoke_import_apps(0); }
+        });
+    }
     let startup = startup_buttons(&app.borrow(), !CONFIG_READ_ONLY.load(Ordering::SeqCst) && !stress && !keep_alive && secs == 0);
     if !startup.is_empty() {
         defer(0, move || {

@@ -11,6 +11,11 @@ fn hash(value: impl Hash) -> u64 {
 }
 
 fn stamp(path: &str) -> Option<u64> {
+    // Shell entries have no file timestamp. The existing refresh action re-reads the icon.
+    if let Some(id) = zaplaunch_sys::apps_folder_id(path) {
+        return Some(hash(("AppsFolder", id)));
+    }
+    let path = path.strip_prefix("image:").unwrap_or(path);
     let meta = fs::metadata(path).ok()?;
     Some(hash((path, meta.len(), meta.modified().ok()?)))
 }
@@ -22,6 +27,10 @@ pub fn matches_pixels(path: &str, cache: &Path, pixels: &(u32,u32,Vec<u8>)) -> b
 }
 
 fn read(file: &Path, source: u64) -> super::IconPixels {
+    read_cached(file, Some(source))
+}
+
+fn read_cached(file: &Path, source: Option<u64>) -> super::IconPixels {
     let file = fs::File::open(file).ok()?;
     let meta = file.metadata().ok()?;
     // shortcut: Shell 关联或快捷方式外部图标资源变化需手动刷新；自动跟随后再补资源指纹。
@@ -30,22 +39,31 @@ fn read(file: &Path, source: u64) -> super::IconPixels {
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() < 40 || bytes.len() as u64 > MAX_BYTES || &bytes[..8] != MAGIC { return None; }
     let number = |start| u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap());
-    if number(8) != source { return None; }
+    if source.is_some_and(|source| number(8) != source) { return None; }
     let word = |start| u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap());
     let (w,h,len) = (word(24),word(28),word(32) as usize);
     if w == 0 || h == 0 || w > 512 || h > 512 || len > 32768 || bytes.len() != 40 + len + w as usize * h as usize * 4 { return None; }
     let dependency = std::str::from_utf8(&bytes[40..40 + len]).ok()?;
-    if !dependency.is_empty() && stamp(dependency)? != number(16) { return None; }
+    if source.is_some() && !dependency.is_empty()
+        && stamp(dependency).is_some_and(|stamp| stamp != number(16)) { return None; }
     Some((w,h,bytes[40 + len..].to_vec()))
 }
 
 pub fn load(path: &str, cache: &Path, force: bool, extract: impl FnOnce() -> super::IconPixels) -> super::IconPixels {
     let source = stamp(path);
     let file = cache.join(cache_file_name(path));
+    // 软件更新可能先删除旧版文件；保留最后一次成功缓存的图标。
+    if source.is_none() {
+        if let Some(pixels) = read_cached(&file, None) { return Some(pixels); }
+    }
     if !force {
         if let Some(pixels) = source.and_then(|s| read(&file,s)) { return Some(pixels); }
     }
-    let pixels = extract()?;
+    let pixels = match extract() {
+        Some(pixels) => pixels,
+        None if !force => return read_cached(&file, None),
+        None => return None,
+    };
     if let Some(source) = source {
         let dependency = if path.to_ascii_lowercase().ends_with(".lnk") { zaplaunch_sys::resolve_shortcut_target(path).unwrap_or_default() } else { String::new() };
         let dep_stamp = if dependency.is_empty() { Some(0) } else { stamp(&dependency) };
@@ -87,6 +105,29 @@ fn prune(cache: &Path) {
 mod tests {
     use super::*;
     #[test]
+    fn custom_icon_survives_deletion_and_recovers_after_replacement() {
+        let root = std::env::temp_dir().join(format!("custom-icon-update-{}",std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("icon.png");
+        let cache = root.join("cache");
+        let key = format!("image:{}",source.display());
+        let old = || Some((1,1,vec![1,2,3,255]));
+        let new = || Some((1,1,vec![4,5,6,255]));
+        fs::write(&source,b"original").unwrap();
+        assert_eq!(load(&key,&cache,false,old),old());
+        fs::remove_file(&source).unwrap();
+        assert_eq!(load(&key,&cache,false,||panic!("do not extract a missing icon")),old());
+        assert!(!matches_pixels(&key,&cache,&old().unwrap()));
+        fs::write(&source,b"replacement with different length").unwrap();
+        assert_eq!(load(&key,&cache,false,new),new());
+        assert!(matches_pixels(&key,&cache,&new().unwrap()));
+        fs::remove_file(&source).unwrap();
+        fs::write(cache.join(cache_file_name(&key)),b"corrupt").unwrap();
+        assert!(load(&key,&cache,false,||None).is_none(),"fallback must still validate cache bytes");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn rejects_changed_dependencies_and_invalid_buffers() {
         let root = std::env::temp_dir().join(format!("native-icon-validation-{}",std::process::id()));
         fs::create_dir_all(&root).unwrap();
@@ -107,6 +148,9 @@ mod tests {
         assert_eq!(read(&file,stamp(source).unwrap()),pixels());
         fs::write(&dependency,b"modified target length").unwrap();
         assert!(read(&file,stamp(source).unwrap()).is_none());
+        fs::remove_file(&dependency).unwrap();
+        assert_eq!(read(&file,stamp(source).unwrap()),pixels(),"deleted shortcut targets must retain cached pixels");
+        fs::write(&dependency,b"target").unwrap();
         for offset in [24,28,32] {
             let mut invalid = original.clone();
             invalid[offset..offset+4].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -187,7 +231,8 @@ mod tests {
         assert!(load(source,&cache,true,||None).is_none());
         assert_eq!(load(source,&cache,false,||panic!("failed refresh must retain good disk cache")),pixels());
         fs::remove_file(source).unwrap();
-        assert!(load(source,&cache,false,||None).is_none());
+        assert_eq!(load(source,&cache,false,||panic!("missing source must retain its cached icon")),pixels());
+        assert_eq!(load(source,&cache,true,||None),pixels());
         fs::write(&source,b"restored").unwrap();
         let blocked = root.join("not-a-directory");
         fs::write(&blocked,b"x").unwrap();

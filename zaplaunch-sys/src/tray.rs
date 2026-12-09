@@ -125,7 +125,7 @@ pub enum TrayEvent {
     StartupLaunchesCompleted(Vec<String>),
     AssetReady,
     PanelActivated,
-    PanelTabFallback(bool, usize),
+    PanelTab(bool, usize),
     StartupHotkeyFailed,
     StartupTrayFailed,
     StartupButtonHotkeysFailed(Vec<(usize, usize)>),
@@ -422,6 +422,7 @@ extern "system" {
     fn SetForegroundWindow(h: HWND) -> BOOL;
     fn GetForegroundWindow() -> HWND;
     fn SetActiveWindow(h: HWND) -> HWND;
+    fn SetFocus(h: HWND) -> HWND;
     fn IsWindowVisible(h: HWND) -> BOOL;
     fn AttachThreadInput(a: DWORD, b: DWORD, attach: BOOL) -> BOOL;
     fn GetWindowThreadProcessId(h: HWND, pid: *mut DWORD) -> DWORD;
@@ -1210,6 +1211,9 @@ pub fn force_foreground(hwnd: isize) -> bool {
         let ok = SetForegroundWindow(h) != 0;
         if attached_to != 0 {
             AttachThreadInput(attached_to, GetCurrentThreadId(), 0);
+        }
+        if GetForegroundWindow() == h && crate::get_focus() == 0 {
+            SetFocus(h);
         }
         ok
     }

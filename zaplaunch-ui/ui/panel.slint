@@ -18,6 +18,7 @@
 import { Palette } from "palette.slint";
 import { ActionButton, DangerLink, IconRenderer, NativeIconImage, TitleIconImage, LetterIcon } from "widgets.slint";
 import { SettingsWindow } from "settings.slint";
+export { ImportWindow, ImportRow } from "import.slint";
 import { PropsWindow } from "props.slint";
 import { AboutWindow } from "about.slint";
 
@@ -105,30 +106,78 @@ component Kbd inherits Rectangle {
 // ===========================================================================
 component CapButton inherits Rectangle {
     in property <string> icon-cmds;
+    in property <bool> active: false;
+    in property <bool> checkable: false;
+    private property <bool> keyboard-focus: false;
+    in property <string> tooltip-text;
     in property <bool> is-close: false;
-    in property <length> hit-width: 46px; // 设置齿轮收窄为 34px
     callback clicked();
 
-    width: hit-width;
+    width: 40px;
     height: 40px;
-    background: tap.has-hover ? (is-close ? Palette.closeHover : Palette.hoverBg) : transparent;
-    animate background { duration: 120ms; }
+    background: transparent;
+    accessible-role: button;
+    accessible-label: root.tooltip-text;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.active;
+    Rectangle {
+        x: (parent.width - self.width) / 2; y: parent.height - 6px;
+        width: tap.has-hover ? 16px : 10px; height: 2px;
+        border-radius: 1px;
+        opacity: tap.has-hover || (focus.has-focus && root.keyboard-focus) ? 1 : 0;
+        background: root.is-close ? Palette.closeHover : Palette.accent;
+        animate width { duration: 100ms; easing: ease-out; }
+        animate opacity { duration: 80ms; }
+    }
+    Tooltip {
+        Rectangle {
+            width: tip.preferred-width + 16px; height: 28px;
+            border-radius: 6px; border-width: 1px;
+            background: Palette.surface; border-color: Palette.plBorder;
+            tip := Text {
+                x: 8px; y: 0; height: parent.height;
+                text: root.tooltip-text; font-size: 12px;
+                color: Palette.ink; vertical-alignment: center;
+            }
+        }
+    }
 
     Path {
-        width: 14px;
-        height: 14px;
-        x: (parent.width - 14px) / 2;
-        y: (parent.height - 14px) / 2;
+        width: tap.pressed ? 14px : (tap.has-hover ? 18px : 14px);
+        height: self.width;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        animate width { duration: 100ms; easing: ease-out; }
         viewbox-width: 24;
         viewbox-height: 24;
         fill: transparent;
-        stroke: tap.has-hover ? (is-close ? #FFFFFF : Palette.ink) : Palette.muted;
-        stroke-width: 1.8px;
+        stroke: root.is-close && tap.has-hover
+            ? (tap.pressed ? Palette.closeHover.darker(0.15) : Palette.closeHover)
+            : (tap.pressed ? Palette.accentActive
+                : (tap.has-hover ? Palette.accentHover : (root.active ? Palette.accent : Palette.muted)));
+        animate stroke { duration: 80ms; }
+        stroke-width: tap.has-hover ? 2.4px : 1.8px;
+        animate stroke-width { duration: 100ms; easing: ease-out; }
         commands: icon-cmds;
     }
 
+    focus := FocusScope {
+        width: parent.width; height: parent.height;
+        enabled: root.tooltip-text != "";
+        key-pressed(event) => {
+            root.keyboard-focus = true;
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                accept
+            } else { reject }
+        }
+    }
     tap := TouchArea {
-        clicked => { root.clicked(); }
+        clicked => {
+            root.keyboard-focus = false;
+            if root.tooltip-text != "" { focus.focus(); }
+            root.clicked();
+        }
         mouse-cursor: pointer;
     }
 }
@@ -168,9 +217,10 @@ component IconAction inherits Rectangle {
 // ===========================================================================
 // 区块 A · 标题栏（设计稿：高 40px，padding-left 14px，gap 8px）
 //   logo 24×24（与 exe / 托盘同源）；标题 12px/600 muted 撑满中间；
-//   右侧：设置齿轮(34px) + 最小化(46px) + 关闭(46px，与最小化重叠 8px)
+//   右侧：图钉、设置、最小化、关闭，均为 40×40
 // ===========================================================================
 component TitleBar inherits Rectangle {
+    in-out property <bool> pinned;
     in property <string> title-text: "ZapLaunch";
     callback settings-clicked();
     callback minimize-clicked();
@@ -192,7 +242,7 @@ component TitleBar inherits Rectangle {
     // 标题：flex:1 → 12px/600 muted，letter-spacing .2px（Slint 无字距，忽略）
     Text {
         x: 14px + 24px + 8px;
-        width: parent.width - 14px - 24px - 8px - 126px; // 右侧按钮区 126px
+        width: parent.width - 14px - 24px - 8px - 160px;
         height: parent.height;
         text: root.title-text;
         font-size: 12px;
@@ -201,21 +251,22 @@ component TitleBar inherits Rectangle {
         vertical-alignment: center;
     }
 
-    // 右侧按钮组（绝对定位实现「关闭与最小化重叠 8px」）：
-    //   关闭 x = W-46；最小化 x = W-46-46+8 = W-84；齿轮 x = W-84-34-8 = W-126
+    // 四个 40px 按钮连续排列，图标中心间距一致。
     CapButton {
-        x: parent.width - 126px;
-        hit-width: 34px;
+        x: parent.width - 120px;
+        tooltip-text: "设置";
         icon-cmds: "M 19.4 15 C 19.13 15.62 19.26 16.34 19.73 16.82 L 19.79 16.88 C 20.57 17.66 20.57 18.93 19.79 19.71 C 19.01 20.49 17.74 20.49 16.96 19.71 L 16.9 19.65 C 16.42 19.18 15.7 19.05 15.08 19.32 C 14.48 19.58 14.08 20.17 14.08 20.83 L 14.08 21 C 14.08 22.1 13.18 23 12.08 23 C 10.98 23 10.08 22.1 10.08 21 L 10.08 20.91 C 10.06 20.23 9.64 19.63 9 19.4 C 8.38 19.13 7.66 19.26 7.18 19.73 L 7.12 19.79 C 6.34 20.57 5.07 20.57 4.29 19.79 C 3.51 19.01 3.51 17.74 4.29 16.96 L 4.35 16.9 C 4.82 16.42 4.95 15.7 4.68 15.08 C 4.42 14.48 3.83 14.08 3.17 14.08 L 3 14.08 C 1.9 14.08 1 13.18 1 12.08 C 1 10.98 1.9 10.08 3 10.08 L 3.09 10.08 C 3.77 10.06 4.37 9.64 4.6 9 C 4.87 8.38 4.74 7.66 4.27 7.18 L 4.21 7.12 C 3.43 6.34 3.43 5.07 4.21 4.29 C 4.99 3.51 6.26 3.51 7.04 4.29 L 7.1 4.35 C 7.58 4.82 8.3 4.95 8.92 4.68 L 9 4.68 C 9.6 4.42 10 3.83 10 3.17 L 10 3 C 10 1.9 10.9 1 12 1 C 13.1 1 14 1.9 14 3 L 14 3.09 C 14 3.75 14.4 4.34 15 4.6 C 15.62 4.87 16.34 4.74 16.82 4.27 L 16.88 4.21 C 17.66 3.43 18.93 3.43 19.71 4.21 C 20.49 4.99 20.49 6.26 19.71 7.04 L 19.65 7.1 C 19.18 7.58 19.05 8.3 19.32 8.92 L 19.32 9 C 19.58 9.6 20.17 10 20.83 10 L 21 10 C 22.1 10 23 10.9 23 12 C 23 13.1 22.1 14 21 14 L 20.91 14 C 20.25 14 19.66 14.4 19.4 15 Z M 15 12 C 15 13.65 13.65 15 12 15 C 10.35 15 9 13.65 9 12 C 9 10.35 10.35 9 12 9 C 13.65 9 15 10.35 15 12 Z";
         clicked => { root.settings-clicked(); }
     }
     CapButton {
-        x: parent.width - 84px;
+        x: parent.width - 80px;
+        tooltip-text: "最小化";
         icon-cmds: "M 5 12 L 19 12";
         clicked => { root.minimize-clicked(); }
     }
     CapButton {
-        x: parent.width - 46px;
+        x: parent.width - 40px;
+        tooltip-text: "关闭";
         is-close: true;
         icon-cmds: "M 6 6 L 18 18 M 18 6 L 6 18";
         clicked => { root.close-clicked(); }
@@ -225,7 +276,7 @@ component TitleBar inherits Rectangle {
     drag_tap := TouchArea {
         x: 0;
         y: 0;
-        width: parent.width - 126px;
+        width: parent.width - 160px;
         height: parent.height;
         mouse-cursor: move;
         pointer-event(e) => {
@@ -233,6 +284,14 @@ component TitleBar inherits Rectangle {
                 root.drag-start();
             }
         }
+    }
+    CapButton {
+        x: parent.width - 160px;
+        active: root.pinned;
+        checkable: true;
+        tooltip-text: root.pinned ? "取消固定" : "固定面板";
+        icon-cmds: "M 8 3 L 16 3 M 9 3 L 9 10 L 6 14 L 6 16 L 18 16 L 18 14 L 15 10 L 15 3 M 12 16 L 12 22";
+        clicked => { root.pinned = !root.pinned; }
     }
 }
 
@@ -455,6 +514,7 @@ component GroupTabItem inherits Rectangle {
 }
 
 component GroupTabs inherits Rectangle {
+    callback open-group(int);
     in property <[Group]> groups;
     in property <int> current: 0;
     in property <bool> keyboard-focused: false;
@@ -498,7 +558,12 @@ component GroupTabs inherits Rectangle {
                             root.group-clicked(index);
                             tab-item.flash();
                         }
-                        right-clicked => { root.group-right-clicked(index); }
+                        ContextMenuArea {
+                            Menu {
+                                MenuItem { title: "打开全组"; activated => { root.open-group(index); } }
+                                MenuItem { title: "编辑分组"; activated => { root.group-right-clicked(index); } }
+                            }
+                        }
                         ensure-visible => {
                             if (tab-item.width >= group-strip.width || tab-item.x + group-strip.content-x < 0px) {
                                 group-strip.content-x = -tab-item.x;
@@ -570,6 +635,7 @@ component GroupTabs inherits Rectangle {
 //   内置线性图标 24×24 1:1 对齐 24 视框；.lb 12px/500 max-width 64 单行省略）
 // ===========================================================================
 component TileView inherits Rectangle {
+    callback hovered(bool);
     in property <Tile> data;
     in property <bool> show-selection: false;
     private property <bool> selected: root.data.sel && root.show-selection;
@@ -582,6 +648,9 @@ component TileView inherits Rectangle {
     in property <bool> drop-after: false;
     private property <bool> dragging: false;
     private property <bool> suppress-click: false;
+    private property <bool> hover-active: tap.has-hover && !root.dragging;
+    private property <length> lift: root.hover-active && !tap.pressed ? 2px : 0px;
+    animate lift { duration: root.hover-active ? 120ms : 160ms; easing: ease-out; }
     // 格宽：由「一行显示数量」决定，Rust 侧按 (496 − (n−1)×2)/n 算好后传入
     //（n=6→81 / n=7→69 / n=8→60.25）。不再写死 81px。
     in property <length> tile-width: 69px;
@@ -611,6 +680,16 @@ component TileView inherits Rectangle {
         icon-slot := Rectangle {
             height: root.show-label ? 52px : root.height;
             background: transparent;
+            Rectangle {
+                x: icon-base.x; y: icon-base.y + 1phx;
+                width: root.icon-edge; height: root.icon-edge;
+                border-radius: 12px;
+                background: transparent;
+                border-width: 1phx;
+                border-color: Palette.dark ? #101318 : #CCD4DF;
+                opacity: root.hover-active && !tap.pressed ? 1 : 0;
+                animate opacity { duration: root.hover-active ? 120ms : 160ms; easing: ease-out; }
+            }
 
             // 所有层共用图标原点，间距取整到物理像素，避免分数 DPI 下两侧差一像素。
             Rectangle {
@@ -632,16 +711,17 @@ component TileView inherits Rectangle {
             // 标准 48×48 图标底座 .pl
             icon-base := Rectangle {
                 x: round((icon-slot.absolute-position.x + (parent.width - root.icon-edge) / 2) / root.pixel-size) * root.pixel-size - icon-slot.absolute-position.x;
-                y: round((icon-slot.absolute-position.y + (root.show-label ? 2px : (parent.height - root.icon-edge) / 2)) / root.pixel-size) * root.pixel-size - icon-slot.absolute-position.y;
+                y: round((icon-slot.absolute-position.y + (root.show-label ? 2px : (parent.height - root.icon-edge) / 2)) / root.pixel-size) * root.pixel-size - icon-slot.absolute-position.y - root.lift;
                 width: root.icon-edge;
                 height: root.icon-edge;
                 border-radius: 12px;
                 background: root.data.has-native-icon
-                    ? transparent
-                    : (root.selected ? Palette.selBg : (tap.has-hover ? Palette.plHover : Palette.plBg));
-                border-width: root.data.has-native-icon ? 0px : 1px;
-                border-color: Palette.plBorder;
+                    ? (root.hover-active ? Palette.plBg : transparent)
+                    : (root.selected ? Palette.selBg : (root.hover-active ? Palette.plHover : Palette.plBg));
+                border-width: root.data.has-native-icon && !root.hover-active ? 0px : 1px;
+                border-color: root.hover-active ? (Palette.dark ? #566171 : #CCD4DF) : Palette.plBorder;
                 animate background { duration: 120ms; }
+                animate border-color { duration: 120ms; }
 
                 // 原生图标先按窗口实际物理尺寸平滑缩放，再交给软件渲染器。
                 if root.data.has-native-icon : NativeIconImage {
@@ -705,6 +785,7 @@ component TileView inherits Rectangle {
     }
 
     tap := TouchArea {
+        changed has-hover => { root.hovered(self.has-hover); }
         clicked => { if (!root.suppress-click) { root.clicked(); } }
         double-clicked => { if (!root.suppress-click) { root.double-clicked(); } }
         mouse-cursor: pointer;
@@ -752,6 +833,7 @@ component TileView inherits Rectangle {
 //   列数可配 6/7/8，grid gap 0 2px，底部 mask 渐隐 86%，右侧 3px 滚动条）
 // ===========================================================================
 component TileGrid inherits Flickable {
+    callback tile-hovered(int, int, bool);
     in property <[[Tile]]> rows;
     in property <bool> show-selection: false;
     in property <length> tile-width: 69px;
@@ -825,6 +907,7 @@ component TileGrid inherits Flickable {
                 clicked => { root.tile-clicked(ri, ci); }
                 double-clicked => { root.tile-double-clicked(ri, ci); }
                 right-clicked => { root.tile-right-clicked(ri, ci); }
+                hovered(on) => { root.tile-hovered(ri, ci, on); }
                 drag-started => { root.tile-drag-started(); }
                 drag-moved(x, y) => { root.tile-drag-moved(ri, ci, x, y); }
                 drag-finished => { root.tile-drag-finished(ri, ci); }
@@ -1063,6 +1146,12 @@ component HistoryPanel inherits Rectangle {
 // 主面板 v2：40(标题) + 44(搜索) + 44(标签) + grid-height(1~6行动态自适应) + 44(底栏)
 // ===========================================================================
 export component MainPanel inherits Window {
+    in-out property <bool> pinned: false;
+    always-on-top: root.pinned;
+    in-out property <string> hover-text;
+    callback tile-hovered(int, int, bool);
+    callback open-group(int);
+    callback import-apps(int);
     title: "ZapLaunch";
     no-frame: true;
     width: 520px;
@@ -1079,6 +1168,7 @@ export component MainPanel inherits Window {
     in-out property <bool> keyboard-navigation: false;
     out property <bool> selection-visible: root.keyboard-navigation || root.searching;
     property <bool> tab-in-groups: false;
+    property <bool> resume-group-on-tab: false;
     out property <bool> group-focus-visible: root.tab-in-groups && panel-focus.has-focus
         && !root.searching && !root.keyboard-navigation && !root.group-modal-open;
     in-out property <length> grid-height: 170px;
@@ -1166,10 +1256,16 @@ export component MainPanel inherits Window {
 
     // 手动聚焦搜索框输入框。
     public function focus-search() {
+        root.resume-group-on-tab = false;
         root.tab-in-groups = false;
         root.text-input-requested = true;
         root.keyboard-navigation = false;
         search-bar.focus-input();
+    }
+
+    public function focus-search-on-show() {
+        root.focus-search();
+        root.resume-group-on-tab = true;
     }
 
     public function reveal-tile(index: int) {
@@ -1178,24 +1274,24 @@ export component MainPanel inherits Window {
 
     // 移除搜索框焦点，将焦点交回主面板根级 FocusScope（使搜索框恢复未聚焦状态并展示占位提示词）。
     public function clear-search-focus() {
+        root.resume-group-on-tab = false;
         root.text-input-requested = false;
         panel-focus.focus();
     }
 
     public function cycle-focus(backwards: bool) {
-        root.tab-consumed();
         if (!root.group-modal-open && root.drag-insert < 0) {
             root.history-open = false;
             if (root.searching) {
                 root.cycle-results(backwards);
-            } else if (root.groups.length == 0 || (!root.search-input-focused &&
+            } else if (root.groups.length == 0 || (!root.resume-group-on-tab && !root.search-input-focused &&
                 ((backwards && root.current-group <= 0) || (!backwards && root.current-group >= root.groups.length - 1)))) {
                 if (!root.search-input-focused) { root.tab-to-search(); }
                 root.focus-search();
             } else {
-                root.current-group = root.search-input-focused
+                root.current-group = root.search-input-focused && !root.resume-group-on-tab
                     ? (backwards ? root.groups.length - 1 : 0)
-                    : max(0, min(root.groups.length - 1, root.current-group + (backwards ? -1 : 1)));
+                    : mod(root.current-group + root.groups.length + (backwards ? -1 : 1), root.groups.length);
                 root.keyboard-navigation = false;
                 root.clear-search-focus();
                 root.tab-in-groups = true;
@@ -1231,6 +1327,7 @@ export component MainPanel inherits Window {
         height: parent.height;
         key-pressed(event) => {
             if (event.text == Key.Tab && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta && !root.group-modal-open) {
+                root.tab-consumed();
                 root.cycle-focus(event.modifiers.shift);
                 accept
             } else if (event.text == Key.Escape && !root.group-modal-open) {
@@ -1259,6 +1356,7 @@ export component MainPanel inherits Window {
 
 
     TitleBar {
+        pinned <=> root.pinned;
         y: 0;
         width: parent.width;
         settings-clicked => { root.settings-clicked(); }
@@ -1275,11 +1373,15 @@ export component MainPanel inherits Window {
         text-changed(s) => { root.search-changed(s); } // 过滤（跨群组）
         accepted => { root.search-accepted(); }       // Enter：启动
         down-pressed => { root.search-down(); }       // ↓：展开运行历史
-        tab-pressed(backwards) => { root.cycle-focus(backwards); }
+        tab-pressed(backwards) => {
+            root.tab-consumed();
+            root.cycle-focus(backwards);
+        }
         release-focus => { panel-focus.focus(); }
     }
 
     GroupTabs {
+        open-group(i) => { root.open-group(i); }
         y: 84px;
         width: parent.width;
         groups: root.groups;
@@ -1308,6 +1410,10 @@ export component MainPanel inherits Window {
         clip: true;
 
         grid := TileGrid {
+            tile-hovered(r, c, on) => {
+                if !on { root.hover-text = ""; }
+                root.tile-hovered(r, c, on);
+            }
             x: 0;
             y: 0;
             width: parent.width;
@@ -1490,6 +1596,17 @@ export component MainPanel inherits Window {
         hit-text: root.hit-text;
         run-hint: root.run-hint;
         run-hint-w: root.run-hint-w;
+    }
+    if root.hover-text != "": Rectangle {
+        x: 0; y: parent.height - 43px; width: parent.width; height: 43px;
+        background: Palette.footBg;
+        Flickable {
+            x: 12px; y: 0; width: parent.width - 24px; height: parent.height;
+            content-width: max(self.width, hover-label.preferred-width);
+            content-height: self.height;
+            hover-label := Text { width: self.preferred-width; height: parent.height;
+                text: root.hover-text; font-size: 12px; color: Palette.ink; vertical-alignment: center; }
+        }
     }
 
     // ⑬ 运行历史浮层（规格 7.11）：覆盖标签行 + 网格区，底边落在底栏上沿。

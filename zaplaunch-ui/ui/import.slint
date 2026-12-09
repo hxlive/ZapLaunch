@@ -1,0 +1,83 @@
+import { Button, LineEdit, CheckBox, ComboBox, ListView, TextEdit } from "std-widgets.slint";
+import { SimpleTitleBar, ActionButton } from "widgets.slint";
+import { Palette } from "palette.slint";
+export struct ImportRow { key: int, name: string, detail: string, selected: bool }
+export component ImportWindow inherits Window {
+    title: "添加已安装应用 · ZapLaunch";
+    icon: @image-url("../../../ZapLaunch-256.png");
+    no-frame: true;
+    background: Palette.surface;
+    default-font-family: "Microsoft YaHei";
+    callback drag-start();
+    width: 504px; preferred-height: 530px;
+    min-height: 450px;
+    in property <[ImportRow]> rows;
+    in property <[string]> groups;
+    in-out property <int> group-index;
+    in-out property <string> query;
+    in-out property <string> new-name;
+    in-out property <bool> only-selected;
+    in-out property <int> source;
+    in property <bool> new-group;
+    in property <bool> ready;
+    in property <bool> busy;
+    in property <int> stage;
+    in property <string> status;
+    in property <string> examples;
+    in property <string> summary;
+    callback update-view();
+    callback toggle(int);
+    callback proceed();
+    callback back();
+    callback undo();
+    callback dismiss();
+    SimpleTitleBar {
+        x: 0; y: 0; width: parent.width; title-text: "添加已安装应用";
+        drag-start => { root.drag-start(); }
+        close-clicked => { if !root.busy { root.dismiss(); } }
+    }
+    VerticalLayout {
+        y: 40px; height: parent.height - 40px; width: parent.width;
+        padding: 12px; spacing: 8px;
+        if root.stage == 0 : VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { color: Palette.ink; text: "添加到分组"; vertical-alignment: center; }
+                ComboBox { model: root.groups; current-index <=> root.group-index; selected => {root.update-view();} }
+            }
+            if root.new-group : LineEdit { placeholder-text: "输入新分组名称"; text <=> root.new-name; edited => {root.update-view();} }
+            Text { color: Palette.ink; text: root.examples; overflow: elide; }
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit { placeholder-text: "搜索应用"; text <=> root.query; edited => {root.update-view();} }
+                ComboBox { model: ["全部来源", "开始菜单", "商店应用"]; current-index <=> root.source; selected => {root.update-view();} }
+                CheckBox { text: "只看已选"; checked <=> root.only-selected; toggled => {root.update-view();} }
+            }
+            ListView {
+                for row in root.rows : HorizontalLayout {
+                    height: 32px;
+                    padding-left: 8px;
+                    // Reserve the overlay scrollbar lane even while it is hidden.
+                    padding-right: 22px;
+                    spacing: 8px;
+                    CheckBox { width: 26px; accessible-label: row.name; checked: row.selected; toggled => {root.toggle(row.key);} }
+                    Rectangle { horizontal-stretch: 1;
+                        Text { x: 0; width: parent.width; color: Palette.ink; text: row.name; overflow: elide; vertical-alignment: center; }
+                        TouchArea { clicked => {root.toggle(row.key);} }
+                    }
+                    Text { width: 132px; text: row.detail; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                }
+            }
+        }
+        if root.stage != 0 : TextEdit { text: root.summary; read-only: true; }
+        Text { color: Palette.ink; text: root.status; wrap: word-wrap; }
+        HorizontalLayout {
+            alignment: end; spacing: 8px;
+            if root.stage == 2 : ActionButton { text: "撤销本次添加"; enabled: !root.busy; clicked => {root.undo();} }
+            if root.stage == 1 : ActionButton { text: "返回修改"; enabled: !root.busy; clicked => {root.back();} }
+            ActionButton { text: root.stage == 2 ? "完成" : "取消"; enabled: !root.busy; clicked => {root.dismiss();} }
+            if root.stage != 2 : ActionButton { kind: 1; text: root.stage == 0 ? "预览添加" : "确认添加"; enabled: root.ready && !root.busy; clicked => {root.proceed();} }
+        }
+    }
+}

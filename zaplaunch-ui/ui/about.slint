@@ -35,6 +35,8 @@ export component AboutWindow inherits Window {
         width: 380px;
         height: 180px;
 
+        Rectangle { x: 0; y: 0; width: parent.width; height: 1px; background: Palette.line; }
+
         // 与 exe / 托盘一致的应用图标，不再画旧的 accent 底闪电。
         NativeIconImage {
             x: 32px;
@@ -50,7 +52,7 @@ export component AboutWindow inherits Window {
             y: 14px;
             width: 196px;
             height: 28px;
-            text: "ZapLaunch";
+            text: "ZapLaunch 闪启台";
             font-size: 20px;
             font-weight: 600;
             color: Palette.ink;
@@ -142,9 +144,9 @@ export component AboutWindow inherits Window {
         }
 
         ok := ActionButton {
-            x: parent.width - 14px - self.width;
+            x: parent.width - 28px - self.width;
             y: (parent.height - 32px) / 2;
-            text: "好";
+            text: "确定";
             kind: 1;
             clicked => { root.close-clicked(); }
         }

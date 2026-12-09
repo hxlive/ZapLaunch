@@ -250,6 +250,7 @@ export component SettingsWindow inherits Window {
     in-out property <string> tray-click: "显示面板";
     in-out property <bool> esc-hide: true;
     in property <string> hotkey-conflict: "";
+    callback add-installed-apps();
     // ---- 数据 ----
     in property <string> config-path: "";
     in-out property <int> history-count: 0;
@@ -279,6 +280,8 @@ export component SettingsWindow inherits Window {
         close-clicked => { root.close-clicked(); }
         drag-start => { root.drag-start(); }
     }
+
+    Rectangle { x: 0; y: 39px; width: parent.width; height: 1px; background: Palette.line; }
 
     // ---- 左导航（主体区 40..476）----
     Rectangle {
@@ -592,11 +595,20 @@ export component SettingsWindow inherits Window {
             width: 312px;
             height: 520px;
 
-            SectionTitle { x: 0px; y: 0px; width: 120px; text: "配置文件"; }
+            SectionTitle { x: 0px; y: 0px; width: 120px; text: "应用"; }
+            ActionRow {
+                x: 0px; y: 26px; width: 312px; show-line: false;
+                title: "批量添加应用";
+                subtitle: "从本机选择应用加入分组";
+                action-text: "添加应用";
+                action => { root.add-installed-apps(); }
+            }
+
+            SectionTitle { x: 0px; y: 92px; width: 120px; text: "配置文件"; }
 
             ActionRow {
                 x: 0px;
-                y: 28px;
+                y: 120px;
                 width: 312px;
                 show-line: false;
                 title: root.config-path;
@@ -607,7 +619,7 @@ export component SettingsWindow inherits Window {
 
             DualActionRow {
                 x: 0px;
-                y: 95px;
+                y: 187px;
                 width: 312px;
                 title: "导入 / 导出";
                 subtitle: "整机迁移用，导出为同一份 JSON";
@@ -617,11 +629,11 @@ export component SettingsWindow inherits Window {
                 primary-clicked => { root.import-config(); }
             }
 
-            SectionTitle { x: 0px; y: 178px; width: 120px; text: "运行历史"; }
+            SectionTitle { x: 0px; y: 270px; width: 120px; text: "运行历史"; }
 
             ActionRow {
                 x: 0px;
-                y: 210px;
+                y: 302px;
                 width: 312px;
                 show-line: false;
                 title: "保留最近 " + root.history-count + " 条";
@@ -632,7 +644,7 @@ export component SettingsWindow inherits Window {
 
             SwitchRow {
                 x: 0px;
-                y: 273px;
+                y: 365px;
                 width: 312px;
                 title: "记录按钮启动时间";
                 subtitle: "关闭后历史列表不再更新";
@@ -645,26 +657,13 @@ export component SettingsWindow inherits Window {
 
             ActionRow {
                 x: 0px;
-                y: 336px;
+                y: 428px;
                 width: 312px;
                 title: "图标缓存";
                 subtitle: root.cache-status;
                 action-text: root.cache-busy ? "重建中…" : "重建缓存";
                 enabled: !root.cache-busy;
                 action => { root.rebuild-cache(); }
-            }
-
-            SectionTitle { x: 0px; y: 419px; width: 120px; text: "重置"; }
-
-            ActionRow {
-                x: 0px;
-                y: 451px;
-                width: 312px;
-                show-line: false;
-                title: "恢复默认设置";
-                subtitle: "只重置设置项，按钮与群组保留";
-                action-text: "恢复默认";
-                action => { root.reset-settings(); }
             }
         }
     }

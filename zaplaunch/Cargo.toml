@@ -11,7 +11,7 @@ name = "zaplaunch"
 path = "src/main.rs"
 
 [dependencies]
-slint = { version = "=1.18.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "raw-window-handle-06"] }
+slint = { version = "=1.18.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "raw-window-handle-06", "unstable-winit-030"] }
 raw-window-handle = "0.6"
 url = "2"
 image = { version = "0.25.10", default-features = false, features = ["ico", "png"] }

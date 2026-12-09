@@ -18,6 +18,7 @@ export component PropsWindow inherits Window {
     in-out property <string> button-icon: "";
     in-out property <string> button-hotkey: "";
     in-out property <bool> recording: false;
+    in-out property <int> drop-revision: 0;
 
     // true = 编辑现有按钮；false = 新建（隐藏删除入口，标题随之变化）。
     in property <bool> editing: true;
@@ -132,6 +133,13 @@ export component PropsWindow inherits Window {
             enabled: !root.group-changed && root.nav-position > 0; clicked => { root.navigate(-1); } }
         ActionButton { x: parent.width - 70px; y: 0; text: "下一项";
             enabled: !root.group-changed && root.nav-position + 1 < root.nav-count; clicked => { root.navigate(1); } }
+    }
+    if !root.editing: Rectangle {
+        x: 14px; y: 108px; width: parent.width - 28px; height: 30px;
+        border-radius: 8px; border-width: 1px; border-color: Palette.plBorder;
+        background: Palette.plBg;
+        Text { width: parent.width; height: parent.height; text: "拖入文件或快捷方式可快速解析，再保存";
+            font-size: 12px; color: Palette.muted; horizontal-alignment: center; vertical-alignment: center; }
     }
     // ---- 表单 6 行：y146 起，每行高32，间距10 ----
     FormField {

@@ -3,6 +3,20 @@ use zaplaunch_core::AppConfig;
 static VIEW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
+fn dropped_folder_names_keep_dots_while_files_omit_extension() {
+    let root = std::env::temp_dir().join(format!("zaplaunch-folder-label-{}", std::process::id()));
+    let folder = root.join("项目.v2.1");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = root.join("说明.v2.txt");
+    std::fs::write(&file, "fixture").unwrap();
+    let folder_label = super::button_from_path(folder.to_str().unwrap()).unwrap().label;
+    let file_label = super::button_from_path(file.to_str().unwrap()).unwrap().label;
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(folder_label, "项目.v2.1", "folder suffixes are part of the name");
+    assert_eq!(file_label, "说明.v2");
+}
+
+#[test]
 fn slow_edit_leaves_ui_free_and_applies_only_confirmed_snapshot() {
     use super::*;
     let _guard = VIEW_TEST_LOCK.lock().unwrap();
@@ -248,6 +262,21 @@ fn grid_lines_are_crisp_theme_aware_and_settings_reuse_the_models() {
         settings.window().request_redraw();settings_window.draw_if_needed(|r|{r.render(&mut settings_pixels,480);});
         image::RgbImage::from_raw(480,640,settings_pixels.iter().flat_map(|p|[p.r,p.g,p.b]).collect()).unwrap().save(std::path::Path::new(&folder).join("grid-lines-settings.png")).unwrap();
     }
+    app.borrow_mut().history = ["old entry", "remaining entry"].into_iter().map(|label| HistoryEntry {
+        target: "fixture.exe".into(), label: label.into(), ts: 0,
+        params: String::new(), work_dir: String::new(), window_state: "normal".into(),
+    }).collect();
+    p.set_history(ModelRc::new(VecModel::from(history_rows(&app.borrow()))));
+    p.set_history_open(true);
+    app.borrow_mut().history.remove(0);
+    refresh_current(&p.as_weak(), &app);
+    assert_eq!(p.get_history().row_count(), 1, "visible history must follow configuration changes");
+    assert_eq!(p.get_history().row_data(0).unwrap().label, "remaining entry");
+    settings.invoke_clear_history(); wait_config();
+    assert!(app.borrow().history.is_empty());
+    assert_eq!(settings.get_history_count(), 0);
+    assert_eq!(p.get_history().row_count(), 0, "clearing history in settings must clear the panel too");
+    assert!(!p.get_history_open(), "an empty history popup must close");
     settings.hide().unwrap();
     set_search_query("计算"); app.borrow_mut().grid_lines=true; refresh_view(&p,&app.borrow());
     assert!(p.get_searching() && p.get_grid_lines());
@@ -366,6 +395,11 @@ fn group_order_preview_cancel_save_and_indexed_state_stay_consistent() {
     p.set_group_modal_name("renamed group".into());
     p.invoke_group_modal_save(); wait_config(); assert_eq!(p.get_current_group(),2);
     assert_eq!(app.borrow().groups[2].name,"renamed group");
+    p.invoke_group_right_clicked(0);
+    p.set_group_modal_name("renamed without moving".into());
+    p.invoke_group_modal_save(); wait_config();
+    assert_eq!(app.borrow().groups[0].name, "renamed without moving");
+    assert_eq!(p.get_current_group(), 2, "renaming another group must not switch groups");
     let previous = current_search_trimmed(); set_search_query("marker"); refresh_view(&p,&app.borrow());
     for i in 0..3 {
         let (gi,bi) = hit_at(i).unwrap();
@@ -430,6 +464,154 @@ fn group_move_index_mapping_covers_both_directions_and_unchanged_groups() {
             assert_eq!(config.groups[mapped].name,index.to_string());
         }
     }}
+}
+
+#[test]
+fn group_launch_queues_every_button_and_pin_resets_on_hide() {
+    use super::*;
+    use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent, PointerEventButton, Key};
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    let _guard = VIEW_TEST_LOCK.lock().unwrap();
+    struct TestPlatform;
+    impl Platform for TestPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+    slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+    let p = MainPanel::new().unwrap();
+    let mut config = AppConfig::default();
+    config.groups[1].buttons = (0..12).map(|i| ButtonConfig {
+        label: format!("item {i}"), target: format!("fixture-{i}.exe"),
+        params: format!("--item={i}"), work_dir: "C:\\fixture".into(),
+        window_state: "maximized".into(), ..empty_button()
+    }).collect();
+    let app = Rc::new(RefCell::new(config));
+    bind_group_actions(&p, &app);
+    // Occupy every slot so this test never starts a real target.
+    PENDING_LAUNCHES.with(|pending| {
+        for id in 0..8 {
+            pending.borrow_mut().insert(id, PendingLaunch {
+                source: LaunchSource::RemovedButton, target: String::new(), params: String::new(),
+                dir: String::new(), label: String::new(), window_state: "normal".into(),
+                hide_generation: None, hist_on: false, hist_max: 20, sound_on: false,
+                network: false, timed_out: false, timeout: Timer::default(),
+            });
+        }
+    });
+    p.invoke_open_group(1);
+    GROUP_LAUNCHES.with(|queue| {
+        let queue = queue.borrow();
+        assert_eq!(queue.len(), 12, "a group larger than the concurrency cap must retain every target");
+        for (index, request) in queue.iter().enumerate() {
+            assert!(matches!(request.source, LaunchSource::Button(1, bi) if bi == index));
+            assert_eq!(request.params, format!("--item={index}"));
+            assert_eq!(request.window_state, "maximized");
+        }
+    });
+    remap_pending_buttons(|gi, bi| Some((gi + 1, bi)));
+    GROUP_LAUNCHES.with(|queue| {
+        assert!(matches!(queue.borrow()[11].source, LaunchSource::Button(2, 11)));
+        queue.borrow_mut().clear();
+    });
+    PENDING_LAUNCHES.with(|pending| pending.borrow_mut().clear());
+    let visible = PANEL_VISIBLE.load(Ordering::SeqCst);
+    p.show().unwrap();
+    p.window().set_size(slint::PhysicalSize::new(520, 342));
+    let position = slint::LogicalPosition::new(373.0, 20.0);
+    p.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+    p.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+    assert!(p.get_pinned(), "the titlebar pin icon must toggle pinning");
+    p.window().dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+    p.window().dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+    assert!(!p.get_pinned(), "the focused pin must support Space");
+    p.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+    p.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Return.into() });
+    assert!(p.get_pinned(), "the focused pin must support Enter");
+    p.set_pinned(true);
+    p.set_hover_text("folder path".into());
+    mark_panel_hidden(&p);
+    assert!(!p.get_pinned());
+    assert!(p.get_hover_text().is_empty());
+    PANEL_VISIBLE.store(visible, Ordering::SeqCst);
+    let w = PropsWindow::new().unwrap();
+    let ctx = Rc::new(RefCell::new(PropsEdit::default()));
+    assert!(fill_new_props(&w, &app.borrow(), &ctx, 0, ""));
+    let revision = w.get_drop_revision();
+    let parsed = ButtonConfig {
+        label: "parsed".into(), target: "C:\\tool.exe".into(), params: "--flag".into(),
+        work_dir: "C:\\work".into(), window_state: "minimized".into(), ..empty_button()
+    };
+    fill_props_fields(&w, &parsed);
+    assert_eq!(w.get_button_target(), "C:\\tool.exe");
+    assert_eq!(w.get_button_params(), "--flag");
+    assert_eq!(w.get_button_work_dir(), "C:\\work");
+    assert!(fill_new_props(&w, &app.borrow(), &ctx, 0, ""));
+    assert_ne!(w.get_drop_revision(), revision, "reopening must invalidate in-flight drop parsing");
+}
+
+#[test]
+fn property_fields_scroll_long_paths_and_keep_drag_selection() {
+    use super::*;
+    use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent, Key, PointerEventButton};
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    struct TestPlatform(Rc<MinimalSoftwareWindow>);
+    impl Platform for TestPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> { Ok(self.0.clone()) }
+    }
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone()))).unwrap();
+    let p = PropsWindow::new().unwrap();
+    let original = format!("C:\\Users\\中文用户\\{}\\application.exe", "LongFolder\\".repeat(20));
+    p.set_button_target(original.as_str().into());
+    p.set_button_work_dir(original.as_str().into());
+    p.set_button_params(original.as_str().into());
+    p.show().unwrap();
+    window.set_size(slint::PhysicalSize::new(420, 506));
+    let render = || {
+        let mut pixels = vec![slint::Rgb8Pixel::default(); 420 * 506];
+        p.window().request_redraw();
+        window.draw_if_needed(|r| { r.render(&mut pixels, 420); });
+        pixels
+    };
+    let key = |key: Key| {
+        p.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        p.window().dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+    };
+    for y in [204.0, 246.0, 288.0] {
+        render();
+        let position = slint::LogicalPosition::new(120.0, y);
+        p.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        p.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+        key(Key::Home);
+        let start = render();
+        key(Key::End);
+        let end = render();
+        let changed = ((y as usize - 10)..(y as usize + 10))
+            .flat_map(|row| (102..392).map(move |col| row * 420 + col))
+            .filter(|&i| start[i] != end[i]).count();
+        assert!(changed > 100, "End must reveal the tail of each long field");
+        key(Key::Home);
+        render();
+        p.window().dispatch_event(WindowEvent::PointerPressed {
+            position: slint::LogicalPosition::new(103.0, y), button: PointerEventButton::Left,
+        });
+        for step in 0..80 {
+            p.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(391.0 + (step % 2) as f32, y) });
+            render();
+        }
+        p.window().dispatch_event(WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(391.0, y), button: PointerEventButton::Left,
+        });
+        key(Key::Backspace);
+        let remaining = match y as i32 {
+            204 => p.get_button_target(),
+            246 => p.get_button_params(),
+            _ => p.get_button_work_dir(),
+        };
+        assert!(original.len() - remaining.len() > 100, "drag selection must extend into text beyond the visible field: {} of {}", remaining.len(), original.len());
+        assert!(remaining.ends_with("application.exe"), "drag deletion must preserve the unselected suffix");
+    }
 }
 
 #[test]
@@ -549,10 +731,7 @@ fn rebuild_cache_updates_icons_waits_for_old_requests_and_survives_settings_clos
         image::RgbaImage::from_raw(pixels.width(),pixels.height(),pixels.as_bytes().to_vec()).unwrap().save(path).unwrap();
     }
     let click_rebuild = || {
-        use slint::platform::{WindowEvent,PointerEventButton};
-        let position = slint::LogicalPosition::new(422.0,425.0);
-        w.window().dispatch_event(WindowEvent::PointerPressed { position,button:PointerEventButton::Left });
-        w.window().dispatch_event(WindowEvent::PointerReleased { position,button:PointerEventButton::Left });
+        w.invoke_rebuild_cache();
     };
     image::RgbaImage::from_pixel(32,32,image::Rgba([90,80,70,255])).save(&a).unwrap();
     std::fs::remove_file(&b).unwrap();
@@ -581,7 +760,8 @@ fn rebuild_cache_updates_icons_waits_for_old_requests_and_survives_settings_clos
     assert_eq!(rows,p.get_rows()); assert_eq!(row,p.get_rows().row_data(0).unwrap());
     let actual = row.row_data(0).unwrap().native_icon.to_rgba8().unwrap();
     assert!(actual.as_bytes() == [90,80,70,255].repeat(32*32));
-    assert!(row.row_data(1).unwrap().native_icon == old_b,"failed refresh must retain the displayed good icon");
+    assert_eq!(row.row_data(1).unwrap().native_icon.to_rgba8().unwrap().as_bytes(),
+        old_b.to_rgba8().unwrap().as_bytes(),"missing source must retain the cached good pixels");
     assert_eq!(app.borrow().groups,config_before.groups);
     for group in &mut app.borrow_mut().groups { group.buttons.clear(); }
     begin_cache_rebuild(&app.borrow(),cache_root.clone(),Some(&reopened));
@@ -633,17 +813,21 @@ fn cache_cleanup_keeps_current_files_and_does_not_delete_unrelated_content() {
     let root = std::env::temp_dir().join(format!("cache-cleanup-{}",std::process::id()));
     let native = root.join("native-icons"); let web = root.join("favicons");
     std::fs::create_dir_all(&native).unwrap(); std::fs::create_dir_all(&web).unwrap();
-    let keys: Vec<String> = vec!["c:\\fixture.exe".into(),"https://example.com".into()];
+    let keys: Vec<String> = vec!["c:\\fixture.exe".into(),"https://example.com".into(),"image:c:\\icon.png".into()];
     let keep_native = native.join(icon_disk_cache::cache_file_name(&keys[0]));
     let keep_web = web.join(web_icons::cache_file_name(&keys[1]));
+    let keep_custom = native.join(icon_disk_cache::cache_file_name(&keys[2]));
+    std::fs::write(&keep_custom,b"fixture").unwrap();
     let old_native = native.join("0123456789abcdef.rgba"); let old_web = web.join("0123456789abcdef.icon");
     for file in [&keep_native,&keep_web,&old_native,&old_web] { std::fs::write(file,b"fixture").unwrap(); }
     let unrelated = native.join("notes.txt"); std::fs::write(&unrelated,b"user data").unwrap();
     let directory = native.join("ffffffffffffffff.rgba"); std::fs::create_dir_all(&directory).unwrap();
     assert_eq!(clean_icon_cache(&root,&keys),0);
+    assert!(keep_custom.exists(),"cleanup must retain configured custom icons");
     assert!(keep_native.exists() && keep_web.exists() && unrelated.exists() && directory.exists());
     assert!(!old_native.exists() && !old_web.exists());
     assert_eq!(clean_icon_cache(&root,&[]),0);
+    assert!(!keep_custom.exists());
     assert!(!keep_native.exists() && !keep_web.exists());
     std::fs::remove_dir_all(&native).unwrap();
     std::fs::write(&native,b"blocked cache directory").unwrap();
@@ -867,6 +1051,61 @@ fn child_centering_uses_actual_sizes_and_keeps_negative_monitor_coordinates() {
 }
 
 #[test]
+fn tile_hover_lifts_icon_without_moving_label_or_click_target() {
+    use super::*;
+    use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent, PointerEventButton};
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    struct TestPlatform(Rc<MinimalSoftwareWindow>);
+    impl Platform for TestPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> { Ok(self.0.clone()) }
+    }
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone()))).unwrap();
+    let p = MainPanel::new().unwrap();
+    icon_scaling::bind(p.global::<zaplaunch_ui::IconRenderer>());
+    let mut pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(48, 48);
+    for pixel in pixels.make_mut_slice() { *pixel = slint::Rgba8Pixel { r: 240, g: 20, b: 20, a: 255 }; }
+    p.set_rows(ModelRc::new(VecModel::from(vec![ModelRc::new(VecModel::from(vec![Tile {
+        label: "Hover test".into(), has_native_icon: true, native_icon: slint::Image::from_rgba8(pixels),
+        ..Default::default()
+    }]))])));
+    p.set_hit_count(1);
+    let clicks = Rc::new(std::cell::Cell::new(0));
+    let observed = clicks.clone();
+    p.on_tile_clicked(move |r, c| { assert_eq!((r, c), (0, 0)); observed.set(observed.get() + 1); });
+    p.show().unwrap();
+    window.set_size(slint::PhysicalSize::new(520, 342));
+    let render = || {
+        std::thread::sleep(Duration::from_millis(180));
+        slint::platform::update_timers_and_animations();
+        let mut pixels = vec![slint::Rgb8Pixel::default(); 520 * 342];
+        p.window().request_redraw();
+        window.draw_if_needed(|r| { r.render(&mut pixels, 520); });
+        pixels
+    };
+    let icon_top = |pixels: &[slint::Rgb8Pixel]| pixels.iter().position(|p| p.r > 220 && p.g < 30 && p.b < 30).unwrap() / 520;
+    for dark in [false, true] {
+        p.global::<Palette>().set_dark(dark);
+        p.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(500.0, 20.0) });
+        let normal = render();
+        p.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(45.0, 160.0) });
+        let hover = render();
+        assert_eq!(icon_top(&normal) - icon_top(&hover), 2, "hover must lift the icon by two pixels");
+        p.set_hover_text("Hover test · C:\\full\\path.exe".into());
+        for y in 192..210 { assert_eq!(&normal[y * 520..y * 520 + 90], &hover[y * 520..y * 520 + 90], "labels must stay still"); }
+        let position = slint::LogicalPosition::new(45.0, 160.0);
+        p.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        let pressed = render();
+        assert_eq!(icon_top(&normal), icon_top(&pressed), "press must lower the icon");
+        p.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+        p.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(500.0, 20.0) });
+        assert!(p.get_hover_text().is_empty(), "moving from a tile into blank space must restore the default status");
+        assert_eq!(icon_top(&normal), icon_top(&render()), "leaving must restore the resting position");
+    }
+    assert_eq!(clicks.get(), 2);
+}
+
+#[test]
 fn default_selection_has_no_ring_until_keyboard_navigation() {
     use super::*;
     use slint::platform::{Platform, PlatformError, WindowAdapter};
@@ -936,6 +1175,19 @@ fn default_selection_has_no_ring_until_keyboard_navigation() {
         assert_eq!(switched.borrow().len(),count,"returning to search must not switch groups again");
     }
     assert_eq!(*switched.borrow(),vec![0,1,2,2,1,0]);
+    for (current, backwards, expected) in [(0,false,1), (1,false,2), (1,true,0), (2,false,0), (0,true,2)] {
+        p.set_current_group(current);
+        p.hide().unwrap(); p.show().unwrap();
+        p.invoke_focus_search_on_show();
+        p.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+        assert!(p.get_search_input_focused(), "reopening must still allow immediate typing");
+        assert_eq!(p.get_current_group(),current);
+        tab(backwards);
+        assert_eq!(p.get_current_group(),expected,"the first Tab must continue from the displayed group");
+        assert_eq!(switched.borrow().last(),Some(&expected));
+        assert!(p.get_group_focus_visible());
+    }
+    tab(false); assert!(p.get_search_input_focused());
     p.set_groups(ModelRc::new(VecModel::from(vec![Group { name:"唯一分组".into() }])));
     tab(false); assert_eq!(p.get_current_group(),0); assert!(!p.get_search_input_focused());
     tab(false); assert!(p.get_search_input_focused());
@@ -1016,7 +1268,7 @@ fn search_tab_cycles_matches_preserves_query_and_launch_target() {
         if backwards { p.window().dispatch_event(WindowEvent::KeyReleased { text:Key::Shift.into() }); }
     };
     set_search_query("match"); p.set_query("match".into()); refresh_view(&p,&config);
-    p.show().unwrap(); p.invoke_focus_search();
+    p.show().unwrap(); p.invoke_focus_search_on_show();
     let rows=p.get_rows();
     for index in 0..60 {
         tab(false);
@@ -1056,6 +1308,62 @@ fn search_tab_cycles_matches_preserves_query_and_launch_target() {
     assert_eq!(p.get_hit_count(),0);
     for backwards in [false,true] { tab(backwards); assert!(p.get_search_input_focused()); }
     assert_eq!(*switched.borrow(),0,"search Tab must never switch groups");
+}
+
+#[test]
+fn dropped_windows_shortcut_launches_after_original_is_deleted() {
+    use super::*;
+    let dir = std::env::temp_dir().join(format!("zaplaunch-shortcut-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let icon = dir.join("test.ico");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ZapLaunch.ico"), &icon).unwrap();
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+            $ErrorActionPreference = 'Stop'
+            $dir = $env:ZAPLAUNCH_TEST_LINK_DIR
+            $shell = New-Object -ComObject WScript.Shell
+            $link = $shell.CreateShortcut((Join-Path $dir '命令行.lnk'))
+            $link.TargetPath = $env:ComSpec
+            $link.Arguments = '/d /c echo ok>launched.txt'
+            $link.WorkingDirectory = $dir
+            $link.WindowStyle = 7
+            $link.IconLocation = (Join-Path $dir 'test.ico') + ',0'
+            $link.Save()
+            $folder = $shell.CreateShortcut((Join-Path $dir 'folder.lnk'))
+            $folder.TargetPath = $dir
+            $folder.Save()
+        "#])
+        .env("ZAPLAUNCH_TEST_LINK_DIR", &dir)
+        .status().unwrap();
+    assert!(status.success());
+
+    let folder = dir.join("folder.lnk");
+    let folder_button = button_from_path(folder.to_str().unwrap()).unwrap();
+    assert_eq!(std::path::Path::new(&folder_button.target), dir);
+    assert!(folder_button.params.is_empty());
+    std::fs::remove_file(folder).unwrap();
+
+    let link = dir.join("命令行.lnk");
+    let button = button_from_path(link.to_str().unwrap()).unwrap();
+    assert_eq!(button.label, "命令行");
+    assert!(button.target.eq_ignore_ascii_case(&std::env::var("ComSpec").unwrap()));
+    assert_eq!(button.params, "/d /c echo ok>launched.txt");
+    assert_eq!(std::path::Path::new(&button.work_dir), dir);
+    assert_eq!(button.window_state, "minimized");
+    std::fs::remove_file(link).unwrap();
+    assert_eq!(std::path::Path::new(&button.icon), icon);
+    assert_eq!(native_icon_key(&button.target, &button.icon), file_icon_key(icon.to_str().unwrap(), true));
+    assert!(execute_launch(&button.target, &button.params, &button.work_dir, &button.window_state));
+
+    let marker = dir.join("launched.txt");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::fs::read_to_string(&marker).is_err() {
+        assert!(std::time::Instant::now() < deadline, "the target must run with the stored arguments and directory");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::remove_file(marker).unwrap();
+    std::fs::remove_file(icon).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 #[test]
@@ -1107,8 +1415,18 @@ fn dropping_into_visible_panel_updates_without_reopening() {
         props: Rc::new(RefCell::new(None)), props_ctx: Rc::new(RefCell::new(PropsEdit::default())),
     };
     let generation = VISIBILITY_GENERATION.load(Ordering::SeqCst);
-    let groups = app.borrow().groups.iter().map(|g| g.name.clone()).collect();
-    host.finish_drop(vec![button_from_path(&path).unwrap()], 0, groups, 0, generation); wait_config();
+    let drop_context = || DropContext {
+        groups: app.borrow().groups.iter().map(|g| g.name.clone()).collect(),
+        group: 0,
+        generation,
+        search_revision: SEARCH_REVISION.get(),
+    };
+    host.finish_drop(vec![button_from_path(&path).unwrap()], 0, drop_context());
+    set_search_query("drop-test");
+    panel.set_query("drop-test".into());
+    wait_config();
+    assert_eq!(panel.get_query(), "drop-test", "a search entered during a save must survive");
+    assert_eq!(current_search_trimmed(), "drop-test");
     assert_eq!(VISIBILITY_GENERATION.load(Ordering::SeqCst), generation, "drop must not re-enter mouse-follow popup positioning");
     assert!(PANEL_VISIBLE.load(Ordering::SeqCst));
     assert_eq!(app.borrow().groups[0].buttons[0].target, path);
@@ -1116,16 +1434,22 @@ fn dropping_into_visible_panel_updates_without_reopening() {
     let saved = zaplaunch_core::load_or_init_from(&dir);
     assert!(!saved.read_only);
     assert_eq!(saved.config.groups[0].buttons[0].target, path);
+    set_search_query("");
+    panel.set_query("".into());
+    refresh_view(&panel, &app.borrow());
 
     // 元数据检查在实际资产线程执行；即使拒绝项存在也必须返回完整批次。
     let worker = asset_worker().unwrap();
-    worker.requests.send(AssetRequest::Drop(vec![path.clone(), dir.join("missing").to_string_lossy().into_owned()], vec!["fixture".into()], 0, generation)).unwrap();
+    let context = drop_context();
+    let search_revision = context.search_revision;
+    worker.requests.send(AssetRequest::Drop(vec![path.clone(), dir.join("missing").to_string_lossy().into_owned()], context)).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let result = worker.results.lock().unwrap().try_recv();
-        if let Ok(AssetResult::Drop(buttons, rejected, groups, gi, returned_generation)) = result {
+        if let Ok(AssetResult::Drop(buttons, rejected, context)) = result {
             assert_eq!(buttons[0].target, path);
-            assert_eq!((rejected, groups, gi, returned_generation), (1, vec!["fixture".into()], 0, generation));
+            assert_eq!((rejected, context.group, context.generation, context.search_revision), (1, 0, generation, search_revision));
+            assert_eq!(context.groups, drop_context().groups);
             break;
         }
         assert!(std::time::Instant::now() < deadline);
@@ -1257,12 +1581,11 @@ fn dropping_into_visible_panel_updates_without_reopening() {
     set_search_query("");
     panel.set_query("".into());
 
-    let group_names = || app.borrow().groups.iter().map(|g| g.name.clone()).collect();
     let count_before_drop = app.borrow().groups[0].buttons.len();
     mark_panel_hidden(&panel);
     let hidden_generation = VISIBILITY_GENERATION.load(Ordering::SeqCst);
     assert_ne!(hidden_generation, generation, "minimize must invalidate delayed show");
-    host.finish_drop(vec![button_from_path(&path).unwrap()], 0, group_names(), 0, generation);
+    host.finish_drop(vec![button_from_path(&path).unwrap()], 0, drop_context());
     wait_config();
     assert!(!PANEL_VISIBLE.load(Ordering::SeqCst), "late drop must not reopen the panel");
     assert_eq!(VISIBILITY_GENERATION.load(Ordering::SeqCst), hidden_generation);
@@ -1272,12 +1595,33 @@ fn dropping_into_visible_panel_updates_without_reopening() {
     VISIBILITY_GENERATION.fetch_add(1, Ordering::SeqCst);
     set_search_query("new search");
     panel.set_query("new search".into());
-    host.finish_drop(vec![button_from_path(&path).unwrap()], 0, group_names(), 0, generation);
+    host.finish_drop(vec![button_from_path(&path).unwrap()], 0, drop_context());
     wait_config();
     assert_eq!(panel.get_query(), "new search");
     assert_eq!(current_search_trimmed(), "new search");
     assert_eq!(zaplaunch_core::load_or_init_from(&dir).config.groups[0].buttons.len(), count_before_drop + 2);
     set_search_query("");
+    panel.set_query("".into());
+    {
+        let mut c = app.borrow_mut();
+        c.tile_order = "usage".into();
+        c.groups[0].buttons = [("A", "notepad.exe"), ("B", "calc.exe")].into_iter()
+            .map(|(label, target)| ButtonConfig { label: label.into(), target: target.into(), ..empty_button() }).collect();
+    }
+    panel.set_current_group(0);
+    refresh_view(&panel, &app.borrow());
+    update_grid_selection(&panel, 1);
+    PENDING_LAUNCHES.with(|pending| pending.borrow_mut().insert(u64::MAX, PendingLaunch {
+        source: LaunchSource::Button(0, 1), target: "calc.exe".into(), params: String::new(),
+        dir: String::new(), label: "B".into(), window_state: "normal".into(),
+        hide_generation: None, hist_on: false, hist_max: 20, sound_on: false, network: false,
+        timed_out: false, timeout: Timer::default(),
+    }));
+    host.finish_launch(&panel, u64::MAX, true);
+    config_writer::flush();
+    assert_eq!(hit_at(0), Some((0, 1)), "B must rise to the first slot");
+    assert_eq!(hit_at(SEL_IDX.load(Ordering::SeqCst)), Some((0, 1)), "Enter must still target B");
+    assert!(panel.get_rows().row_data(0).unwrap().row_data(0).unwrap().sel);
 }
 
 #[test]
@@ -1439,3 +1783,24 @@ fn in_flight_shortcut_is_not_queued_again_on_cache_miss() {
     LNK_TARGET_CACHE.with(|cache| assert!(!cache.borrow().entries.contains_key(key)));
     PENDING_SHORTCUTS.with(|pending| assert!(pending.borrow_mut().remove(key)));
 }
+#[test]
+fn apps_folder_icon_uses_native_cache_key() {
+    use super::{icon_disk_cache, native_icon_key};
+    let codex = r"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App";
+    assert_eq!(native_icon_key(codex, "").as_deref(), Some(codex));
+    assert_eq!(native_icon_key(r"Shell:appsfolder/OpenAI.Codex_2p2nqsd0c76g0!App", "").as_deref(), Some(codex));
+    assert_eq!(native_icon_key(codex, r"C:\icons\override.png").as_deref(), Some(r"image:c:\icons\override.png"));
+    assert!(native_icon_key("shell:Downloads", "").is_none());
+
+    if let Ok(target) = std::env::var("ZAPLAUNCH_TEST_APPS_FOLDER_ICON") {
+        let key = native_icon_key(&target, "").expect("native icon key");
+        let root = std::env::temp_dir().join(format!("zaplaunch-appsfolder-icon-{}", std::process::id()));
+        let (width, height, pixels) = icon_disk_cache::load(&key, &root, true, || {
+            zaplaunch_sys::extract_file_icon_rgba(&key)
+        }).expect("installed app must supply an icon");
+        assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(icon_disk_cache::matches_pixels(&key, &root, &(width, height, pixels)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
